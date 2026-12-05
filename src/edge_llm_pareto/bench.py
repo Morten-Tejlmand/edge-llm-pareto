@@ -32,6 +32,32 @@ def make_workload(prompt_tokens=2000, max_output_tokens=None, temperature=0.0):
                 temperature=temperature)
 
 
+def trial_questions(n_questions: int, per_trial: int, seed: int, trial: int) -> list[int]:
+    """Seeded random question indices for one trial.
+
+    Every deployment and concurrency level gets the same questions for the same
+    trial number, so comparisons stay paired. Trials take consecutive slices of
+    one seeded permutation: 30 trials x 3 questions cover 90 distinct questions
+    of 100 before the permutation wraps.
+    """
+    if n_questions < 1 or per_trial < 1:
+        raise ValueError('need at least one question and one question per trial')
+    order = list(range(n_questions))
+    random.Random(seed).shuffle(order)
+    return [order[(trial * per_trial + j) % n_questions] for j in range(per_trial)]
+
+
+def agent_request_ids(questions: list[int], n_questions: int, agent: int, order_seed: str) -> list[int]:
+    """Request ids for one agent: every trial question once, in the agent's own
+    seeded random order. `request_id % n_questions` is the question index (the
+    contract `make_prompt` and quality scoring rely on); the quotient keeps ids
+    unique within the trial."""
+    order = list(questions)
+    random.Random(f'{order_seed}/agent{agent}').shuffle(order)
+    k = len(questions)
+    return [index + n_questions * (agent * k + j) for j, index in enumerate(order)]
+
+
 def make_prompt(workload, seed):
     """Approximate the requested length using the Qwen3 filler calibration."""
     if workload.get("prompts"):
@@ -160,8 +186,14 @@ async def run_concurrency_level(
     duration_seconds: float = 0,
     load_warmup_seconds: float = 30,
     full_dataset: bool = False,
+    questions: list[int] | None = None,
+    order_seed: str = '',
 ) -> dict:
     """Run a closed-loop request pool, optionally for a fixed measurement window.
+
+    With `questions` (shared-question trials), every agent asks each listed
+    question once, in its own seeded random order: `concurrency x len(questions)`
+    requests, identical question set at every concurrency level.
 
     Timed trials refill throughout load warmup and measurement, then drain
     outside the window. Streaming logprob token counts must match final usage.
@@ -177,6 +209,8 @@ async def run_concurrency_level(
         raise ValueError('duration and load warmup must be finite and nonnegative')
     if full_dataset and (duration_seconds or not wl.get('prompts')):
         raise ValueError('full_dataset requires a prompt dataset and finite trials')
+    if questions is not None and (not questions or duration_seconds or full_dataset or not wl.get('prompts')):
+        raise ValueError('shared questions require a prompt dataset, finite trials and no full_dataset')
     client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=600.0, max_retries=0)
     for seed in range(warmup_requests):
         warmup = await _one_request(client, model, wl, -seed - 1)
@@ -188,19 +222,22 @@ async def run_concurrency_level(
         request_offset = 0
     counter = (itertools.count(request_offset) if duration_seconds else
                iter(range(request_offset, request_offset + total_requests)))
+    agent_ids = ([iter(agent_request_ids(questions, len(wl['prompts']), a, order_seed))
+                  for a in range(concurrency)] if questions is not None else None)
     lock = asyncio.Lock()
     results: list[dict] = []
     intervals = []
     stop = False
 
-    async def agent() -> None:
+    async def agent(own=None) -> None:
         """One simulated agent: issues requests back-to-back, keeping exactly
-        one in flight, so `concurrency` is the true in-flight request count."""
+        one in flight, so `concurrency` is the true in-flight request count.
+        `own` is the agent's private request list (shared-question trials)."""
         while True:
             if stop:
                 return
             async with lock:
-                seed = next(counter, None)
+                seed = next(own if own is not None else counter, None)
             if seed is None:
                 return
             if duration_seconds:
@@ -240,7 +277,8 @@ async def run_concurrency_level(
                     stop = True
                 else:
                     t0 = time.perf_counter()
-                    await asyncio.gather(*(agent() for _ in range(concurrency)))
+                    await asyncio.gather(*(agent(agent_ids[a] if agent_ids else None)
+                                           for a in range(concurrency)))
                     t1 = time.perf_counter()
                 wall_s = t1 - t0
             # Keep full answers for QA and validate token accounting, but drain
@@ -286,8 +324,12 @@ async def run_concurrency_level(
         "duration_seconds": duration_seconds,
         "load_warmup_seconds": load_warmup_seconds if duration_seconds else 0,
         "measurement_mode": ('fixed_duration_logprobs_v1' if duration_seconds else
-                             'full_dataset_v1' if full_dataset else 'finite_pool'),
-        "question_order": 'dataset_order' if full_dataset else 'request_id_modulo_dataset',
+                             'full_dataset_v1' if full_dataset else
+                             'shared_questions_v1' if questions is not None else 'finite_pool'),
+        "question_order": ('dataset_order' if full_dataset else
+                           'per_agent_seeded_shuffle_v1' if questions is not None else 'request_id_modulo_dataset'),
+        "trial_questions": ([wl['prompts'][i].get('id', i) for i in questions]
+                            if questions is not None else None),
         "latency_s_p95": _pct([r["latency_s"] for r in ok if r["latency_s"] is not None], 95) if ok else None,
         "chunk_latency_s_mean": _mean(all_itls) if all_itls else None,
         "chunk_latency_s_p95": _pct(all_itls, 95) if all_itls else None,
@@ -387,8 +429,12 @@ async def sweep(base_url, model, concurrency_levels, wl, label, out_path=None,
                 seed=0, resume=False, workloads=None, idle_seconds=0,
                 telemetry_interval=.1, system_baseline=None, reference_path=None,
                 warmup_trials=0, duration_seconds=0, load_warmup_seconds=30,
-                full_dataset=False):
+                full_dataset=False, shared_questions=False):
     """Run every (workload, concurrency, trial) job once, in seeded random order.
+
+    `shared_questions`: each trial draws `requests_per_agent` seeded random
+    questions (see `trial_questions`) and every agent asks all of them in its
+    own random order, at every concurrency level.
 
     `warmup_trials` full trials are run and discarded before the first measured
     trial on this server, using the first pending job's workload and concurrency.
@@ -397,7 +443,16 @@ async def sweep(base_url, model, concurrency_levels, wl, label, out_path=None,
     """
     if warmup_trials < 0:
         raise ValueError("warmup_trials must be nonnegative")
+    if shared_questions and (full_dataset or duration_seconds or
+                             any(not w.get('prompts') for w in (workloads or [wl]))):
+        raise ValueError("shared_questions requires a prompt dataset, finite trials and no full_dataset")
     metadata = metadata or {}
+
+    def question_kwargs(w, trial):
+        if not shared_questions:
+            return {}
+        return dict(questions=trial_questions(len(w['prompts']), requests_per_agent, seed, trial),
+                    order_seed=f'{seed}/{trial}')
     completed = set()
     if resume and out_path and Path(out_path).exists():
         for row in read_records(out_path, repair=True):
@@ -428,6 +483,10 @@ async def sweep(base_url, model, concurrency_levels, wl, label, out_path=None,
         if full_dataset:
             identity['measurement_protocol'].update(mode='full_dataset_v1',
                 question_order='dataset_order', request_offset=0)
+        if shared_questions:
+            identity['measurement_protocol'].update(mode='shared_questions_v1',
+                question_sampling='seeded_permutation_slice_v1',
+                question_order='per_agent_seeded_shuffle_v1', questions_per_trial=requests_per_agent)
         config_id = stable_id(identity)
         return identity, config_id, stable_id([config_id, trial])
 
@@ -439,7 +498,9 @@ async def sweep(base_url, model, concurrency_levels, wl, label, out_path=None,
             # trial's range so the discarded trial never reuses their prompts.
             discarded = await run_concurrency_level(base_url, model, c, w, requests_per_agent,
                                                     monitor_gpu=False, warmup_requests=warmup_requests,
-                                                    request_offset=(repeats + i) * c * requests_per_agent)
+                                                    request_offset=(repeats + i) * c * requests_per_agent,
+                                                    # Trial index past the measured ones: next questions in the permutation.
+                                                    **question_kwargs(w, repeats + i))
             print(f"  {label} c={c} warmup trial {i + 1}/{warmup_trials} (discarded): "
                   f"{discarded['output_tok_s']} tok/s, {discarded['failed']} failed", flush=True)
     rows = []
@@ -452,7 +513,8 @@ async def sweep(base_url, model, concurrency_levels, wl, label, out_path=None,
                                           request_offset=0 if full_dataset else trial * c * requests_per_agent,
                                           duration_seconds=duration_seconds,
                                           load_warmup_seconds=load_warmup_seconds,
-                                          full_dataset=full_dataset)
+                                          full_dataset=full_dataset,
+                                          **question_kwargs(w, trial))
         row = dict(row)
         measured_quality = row.get('quality') if w.get('evaluation_mode') == 'measured_qa' else None
         row.update(metadata)

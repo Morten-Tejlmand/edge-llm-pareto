@@ -95,7 +95,7 @@ class LlamaSweepTests(unittest.TestCase):
                 patch.object(serve, "tail_log", return_value="unsupported kernel"), \
                 patch.object(bench, "run_concurrency_level", AsyncMock(return_value=row)) as run, \
                 patch.object(sys, "argv", ["sweep.py", "--model",
-                                          "qwen3-4b-2507", "--concurrency", "4", "--results-dir", directory] + (["--workloads", str(ROOT / "configs/workloads/pilot.yaml")] if workloads else []) + (extra or [])):
+                                          "qwen3-4b-2507", "--concurrency", "4", "--results-dir", directory] + (["--workloads", str(ROOT / "configs/workloads/synthetic.yaml")] if workloads else []) + (extra or [])):
             rc = cli.main()
         saved = json.loads(next(Path(directory).glob("*.jsonl")).read_text().splitlines()[0])
         return rc, saved, start, run, download, handle

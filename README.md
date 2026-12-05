@@ -37,13 +37,12 @@ llama.cpp smoke-test defaults.
 
 ```bash
 scripts/spark_run.sh vllm-check  # vLLM only: each vLLM row once + tokenizer/likelihood/QA check
-scripts/spark_run.sh smoke   # setup + one quick trial per engine
-scripts/spark_run.sh pilot   # + pilot subset: concurrency 1,4,16, 5 trials (~11 h estimate)
-scripts/spark_run.sh full    # + full study: 50 configurations x 30 trials (re-estimate from pilot)
+scripts/spark_run.sh pilot   # setup + every artifact at concurrency 1,4,16, 5 trials (30 configurations, ~11 h)
+scripts/spark_run.sh full    # setup + preflight (every configuration once) + full study: 50 configurations x 30 trials
 ```
 
 It runs `uv sync`, builds a CUDA `llama-server` if needed, checks the GPU,
-downloads the pinned Unsloth GGUFs (vLLM fetches its pinned safetensors itself), runs a smoke test and then the chosen study,
+downloads the pinned Unsloth GGUFs and vLLM safetensors, runs the chosen study,
 and writes a report. vLLM is found automatically (`$VLLM`, `PATH`, `~/vllm-env`,
 other `~/*/bin`); it is provisioned separately, see [engines](docs/engines.md#vllm).
 Without it only llama.cpp runs. Results go to `results/pilot/` or `results/full/`;
@@ -89,11 +88,26 @@ GPU. It downloads only model configuration JSON. Real runs always probe the GB10
 and use OS-reported physical memory, which can be smaller than nominal capacity.
 The sweep refuses a different GPU to avoid accidentally collecting laptop data.
 
-Performance requests default to a **256-output-token cap**, configurable with
-`--output-tokens`; the study (`configs/study.yaml`) uses 2048. QA is uncapped by default within the configured context;
+Performance and study requests have **no artificial output-token cap** by default.
+`--output-tokens N` optionally adds one; `--output-tokens none` removes it. QA is also uncapped within context;
 `--quality-max-tokens` sets its independent limit (`--max-tokens` for standalone
 `evaluate.py`). Both paths retain actual output counts and termination reasons.
 Context boundaries and existing request timeouts still apply.
+
+Every study trial answers the **same 100 questions once, in dataset order**.
+Workers take the next question when they finish; the trial ends after the final
+answer, with the complete batch included in throughput and energy. To run only concurrency 16:
+
+```bash
+.venv/bin/python scripts/qa_study.py --concurrency 16
+```
+
+This is a finite batch: up to 16 requests run concurrently, and concurrency falls
+as the final requests finish. Effective concurrency is recorded alongside the
+nominal value. Each vLLM variant must pass an input/output tokenizer check before
+trials: all questions and reference answers, plus independently decoded generated
+token IDs in streamed and nonstreamed output. Reports are saved as
+`*.tokenizer.json`. See [measurement details](docs/experiments.md).
 
 ## Memory defaults
 
@@ -148,7 +162,8 @@ memory-bandwidth/compute crossover. A fixed-task quality evaluator is available;
 - `scripts/budget.py`: memory estimates; `scripts/sweep.py`: server orchestration.
 - `src/edge_llm_pareto/`: hardware probing, launch, benchmark and monitoring.
 - `scripts/report.py`: tabular results and Pareto selection.
-- [Pipeline](docs/pipeline.md), [open questions](docs/open-questions.md).
+- [Pipeline](docs/pipeline.md), [open questions](docs/open-questions.md),
+  [decision log](docs/decision.md).
 
 Local regression tests: `PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v`.
 The native runtime and actual model/kernel execution must be validated on
@@ -177,7 +192,7 @@ from edge_llm_pareto.bench import make_workload, make_prompt
 
 workload = make_workload(prompt_tokens=2000)
 prompt = make_prompt(workload, seed=0)
-print(workload["max_output_tokens"])  # 256
+print(workload["max_output_tokens"])  # None (uncapped within context)
 ```
 
 The monitor remains a class because it owns a background thread and must stop it

@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# One-shot runner for the DGX Spark (GB10): setup, model download, smoke test,
-# then the selected study run and report. Safe to re-run: every step reuses
+# One-shot runner for the DGX Spark (GB10): setup, model download, then the
+# selected study run and report. Safe to re-run: every step reuses
 # what already exists (venv, llama.cpp build, Hugging Face cache), and an
 # interrupted pilot/full run continues from results/<mode>/, skipping
 # completed trials. vLLM is found automatically ($VLLM, PATH, ~/vllm-env, ...).
 #
 # Usage (from the repository root, ideally inside tmux):
-#   scripts/spark_run.sh smoke   # setup + one quick trial per engine (~30 min)
-#   scripts/spark_run.sh pilot   # smoke + pilot subset (~11 h estimate)
-#   scripts/spark_run.sh full    # smoke + full study, 1,500 trials (re-estimate from pilot)
-#   scripts/spark_run.sh vllm-check  # vLLM only: every vLLM row once (DeepSeek first),
+#   scripts/spark_run.sh pilot   # every artifact at concurrency 1,4,16, 5 trials
+#                                # (30 configurations, 150 trials, ~11 h estimate)
+#   scripts/spark_run.sh full    # preflight + full study, 1,500 trials (re-estimate from pilot)
+#   scripts/spark_run.sh vllm-check  # vLLM only: every vLLM row once (models in config order),
 #                                    # then tokenizer check, likelihood and QA summary
 #
 # Optional environment variables:
@@ -19,12 +19,11 @@
 #                                        if none is found, only llama.cpp is run
 #   HF_TOKEN=...                         Hugging Face token, if downloads need one
 #   ENGINES=llama_cpp                    run llama.cpp only, even if vLLM is installed
-#   SKIP_SMOKE=1                         skip the smoke test (not recommended)
 set -euo pipefail
 
 MODE="${1:-pilot}"
-case "$MODE" in smoke|pilot|full|vllm-check) ;; *)
-  echo "Usage: $0 [smoke|pilot|full|vllm-check]" >&2; exit 2;; esac
+case "$MODE" in pilot|full|vllm-check) ;; *)
+  echo "Usage: $0 [pilot|full|vllm-check]" >&2; exit 2;; esac
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -250,7 +249,7 @@ EOF
 }
 
 validate_answers() {  # count trials whose answers show a decoding or extraction failure
-  # Catches the two pilot bugs that passed the smoke test: raw 'Ġ'/'Ċ' tokenizer
+  # Catches the two bugs that got through the first pilot: raw 'Ġ'/'Ċ' tokenizer
   # symbols (DeepSeek on vLLM) and reasoning left in the scored answer (Qwen on
   # vLLM: the chat template opens <think> in the prompt). Exact match 0 is only
   # a warning: one c=1 trial scores just 3 questions.
@@ -285,8 +284,9 @@ EOF
 # ---------------------------------------------------------------- vLLM check
 if [ "$MODE" = "vllm-check" ]; then
   OUT="results/vllm-check-$STAMP"
-  # DeepSeek first: small, and the model with the known vLLM tokenizer problem.
-  for model in deepseek-r1-0528-qwen3-8b qwen3.8-27b; do
+  # Every model with vLLM rows in configs/study.yaml, in config order.
+  VLLM_MODELS=$("$PY" -c "import yaml; print(' '.join(yaml.safe_load(open('configs/study.yaml'))['study']['native_vllm_rungs']))")
+  for model in $VLLM_MODELS; do
     step "vLLM check: $model, every vLLM row, concurrency 1, one trial"
     run_study "$OUT" --models "$model" --concurrency 1 --repeats 1 \
       || echo "Some $model cells failed; continuing."
@@ -322,24 +322,10 @@ EOF
   exit 0
 fi
 
-# ---------------------------------------------------------------- smoke
-if [ "${SKIP_SMOKE:-0}" != "1" ]; then
-  step "Smoke test: DeepSeek 8B (llama.cpp UD-Q4_K_XL, vLLM BF16), concurrency 1, one trial"
-  SMOKE_DIR="results/smoke-$STAMP"
-  run_study "$SMOKE_DIR" --models deepseek-r1-0528-qwen3-8b --rungs gguf-ud-q4_k_xl,native-bf16 \
-    --concurrency 1 --repeats 1 || die "Smoke test failed; see $SMOKE_DIR and $LOG."
-  BAD=$(skipped_rows "$SMOKE_DIR")
-  [ "$BAD" = "0" ] || die "Smoke test recorded $BAD skipped/failed rows; see $SMOKE_DIR."
-  BAD=$(validate_answers "$SMOKE_DIR")
-  [ "$BAD" = "0" ] || die "Smoke test: $BAD trials failed the answer check; see $SMOKE_DIR."
-  echo "Smoke test passed."
-fi
-[ "$MODE" = "smoke" ] && { step "Done (smoke only)."; exit 0; }
-
 # ---------------------------------------------------------------- preflight
 # Before the multi-day study: every configuration once at c=1 (both engines,
-# both models), with the tokenizer and answer checks. The smoke test covers only
-# DeepSeek, which let the Qwen-on-vLLM scoring bug through the pilot.
+# every model), with the tokenizer and answer checks, so a scoring bug like the
+# first pilot's Qwen-on-vLLM one stops the run before the multi-day study.
 if [ "$MODE" = "full" ] && [ "${SKIP_PREFLIGHT:-0}" != "1" ]; then
   step "Preflight: every configuration once at concurrency 1 (~1.5-2 h; SKIP_PREFLIGHT=1 skips)"
   PRE_DIR="results/preflight-$STAMP"

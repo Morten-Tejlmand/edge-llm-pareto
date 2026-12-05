@@ -184,6 +184,63 @@ class TrialCoverageTest(unittest.TestCase):
                     self.assertEqual(active, 0)
                     self.assertEqual(row['measurement_mode'], 'full_dataset_v1')
 
+    def test_trial_questions_are_seeded_and_new_each_trial(self):
+        trials = [bench.trial_questions(100, 3, 42, t) for t in range(30)]
+        self.assertEqual(trials, [bench.trial_questions(100, 3, 42, t) for t in range(30)])
+        self.assertEqual(len({q for t in trials for q in t}), 90)
+        self.assertNotEqual(trials[0], bench.trial_questions(100, 3, 7, 0))
+        self.assertNotEqual(sorted(trials[0]), [0, 1, 2])
+
+    def test_shared_questions_every_agent_asks_all_in_its_own_order(self):
+        tasks = [dict(id=str(i), prompt=f'Question {i}?', answers=['answer']) for i in range(100)]
+        wl = dict(bench.make_workload(), prompts=tasks)
+        questions = bench.trial_questions(100, 3, 42, 0)
+        submitted = []
+        active = peak = 0
+
+        async def request(client, model, workload, seed):
+            nonlocal active, peak
+            submitted.append(seed)
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(.001)
+            active -= 1
+            return bench.request_result(True, seed, token_count_source='server', output_tokens=1, latency_s=.001)
+
+        with patch('openai.AsyncOpenAI', return_value=Mock(close=AsyncMock())), \
+             patch.object(bench, '_one_request', side_effect=request):
+            for concurrency in (1, 4, 16):
+                submitted.clear()
+                peak = 0
+                row = asyncio.run(bench.run_concurrency_level('', 'm', concurrency, wl, 3,
+                    monitor_gpu=False, questions=questions, order_seed='42/0'))
+                self.assertEqual(row['requests'], 3 * concurrency)
+                self.assertEqual(len(set(submitted)), 3 * concurrency)  # unique request ids
+                self.assertEqual(sorted(s % 100 for s in submitted), sorted(questions * concurrency))
+                self.assertEqual(peak, concurrency)
+                self.assertEqual(row['measurement_mode'], 'shared_questions_v1')
+                self.assertEqual(row['trial_questions'], [str(q) for q in questions])
+        orders = {tuple(i % 100 for i in bench.agent_request_ids(questions, 100, a, '42/0')) for a in range(16)}
+        self.assertGreater(len(orders), 1)  # agents do not all ask in the same order
+        self.assertTrue(all(sorted(o) == sorted(questions) for o in orders))
+
+    def test_shared_question_sweeps_reuse_trial_questions_at_every_concurrency(self):
+        row = dict(output_tok_s=10, failed=0)
+        wl = dict(bench.make_workload(), prompts=[dict(id=str(i), prompt='q') for i in range(100)])
+        with patch.object(bench, 'run_concurrency_level', AsyncMock(return_value=row)) as run:
+            asyncio.run(bench.sweep('', 'm', [1, 4, 16], wl, 'q4', requests_per_agent=3,
+                                    repeats=2, seed=42, warmup_trials=1, shared_questions=True))
+        calls = run.await_args_list
+        warmup, measured = calls[0], calls[1:]
+        self.assertEqual(len(measured), 6)
+        by_trial = {}
+        for call in measured:
+            by_trial.setdefault(call.kwargs['order_seed'], set()).add(tuple(call.kwargs['questions']))
+        self.assertEqual({k: len(v) for k, v in by_trial.items()}, {'42/0': 1, '42/1': 1})
+        self.assertEqual(warmup.kwargs['questions'], bench.trial_questions(100, 3, 42, 2))
+        with self.assertRaisesRegex(ValueError, 'shared_questions'):
+            asyncio.run(bench.sweep('', 'm', [1], wl, 'q4', shared_questions=True, full_dataset=True))
+
     def test_full_dataset_sweeps_start_each_trial_at_zero(self):
         row = dict(output_tok_s=10, failed=0)
         with patch.object(bench, 'run_concurrency_level', AsyncMock(return_value=row)) as run:

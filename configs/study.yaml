@@ -16,24 +16,32 @@ study:
   engines: [llama_cpp, vllm]
   # Engines that run the GGUF `model_rungs` matrix (default: all `engines`).
   gguf_engines: [llama_cpp]
-  # Light protocol sized for ~4 days of machine time (bandwidth estimate, not
-  # yet measured): each trial is short, and request ids continue across trials
-  # so 30 trials together cover the QA set (>=90 of 100 questions per cell).
+  # Each trial draws 3 seeded random questions from the QA set; every agent asks
+  # all 3 in its own random order (c x 3 requests per trial). Trial t uses the
+  # same 3 questions at every concurrency level and in every deployment, and
+  # consecutive trials take new questions, so 30 trials cover 90 of the 100.
+  # Quality ranking comes from the likelihood pass below (all 100 questions).
+  full_dataset: false
+  shared_questions: true
+  duration_seconds: 0
   repeats: 30
-  requests_per_agent: 3
+  requests_per_agent: 3  # questions per trial, asked by every agent
   warmup_requests: 1
   # One full trial, run and discarded after each server start. The pilot's first
   # trial per server ran ~2x faster than later ones (docs/pilot-findings-vllm.md).
   warmup_trials: 1
-  # Raised from 256 after the pilot: 15-20% of answers at c=16 hit 256 before the
-  # reasoning finished. Longest QA prompt ~800 tokens + 2048 fits the 4096 context.
-  output_tokens: 2048
+  # No artificial output-token cap; EOS, context capacity and request timeout apply.
+  output_tokens: null
   # Teacher-forced answer likelihood on the QA set, once per artifact before its
   # trials: answer perplexity and KL divergence to the BF16 reference
   # (src/edge_llm_pareto/likelihood.py; summarize with scripts/likelihood_report.py).
   likelihood: true
   likelihood_top_k: 20
-  context: 4096
+  # Per-slot context. With no output cap this is the only length bound: QA prompts
+  # are <=~800 tokens, so 8192 leaves ~7,300 output tokens. At 4096 the context
+  # itself acted as a ~3,300-token cap. 16 x 8192 slots fit every variant; Qwen
+  # BF16 is the tightest (~17 slots of KV at 256 KiB/token in the pilot budget).
+  context: 8192
   server_parallel: 16
   seed: 42
   # llama.cpp: Unsloth GGUF. BF16 references are unquantized conversions of the

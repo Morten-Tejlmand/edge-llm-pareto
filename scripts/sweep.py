@@ -83,6 +83,9 @@ def main() -> int:
     ap.add_argument("--requests-per-agent", type=int, default=1)
     ap.add_argument("--full-dataset", action='store_true',
                     help="answer every dataset question once per trial, in dataset order, at every concurrency")
+    ap.add_argument("--shared-questions", action='store_true',
+                    help="each trial draws --requests-per-agent seeded random questions; every agent asks all "
+                         "of them in its own random order (same questions at every concurrency and deployment)")
     ap.add_argument('--validate-output-tokenizer', action='store_true',
                     help='validate vLLM input/output tokens against the pinned publisher tokenizer before trials')
     ap.add_argument("--duration-seconds", type=float, default=0,
@@ -146,6 +149,8 @@ def main() -> int:
         ap.error("duration and load warmup must be finite and nonnegative")
     if args.full_dataset and (args.duration_seconds or not (args.qa_dataset or args.prompt_dataset)):
         ap.error("--full-dataset requires a dataset and cannot be combined with timed trials")
+    if args.shared_questions and (args.full_dataset or args.duration_seconds or not (args.qa_dataset or args.prompt_dataset)):
+        ap.error("--shared-questions requires a dataset and cannot be combined with --full-dataset or timed trials")
     if args.target == "jetson" and not all(any(arg == flag or arg.startswith(flag + "=") for arg in sys.argv) for flag in ("--host-reserve-gib", "--runtime-overhead-gib")):
         ap.error("Jetson requires explicit --host-reserve-gib and --runtime-overhead-gib calibrated for your device")
     cfg = yaml.safe_load(Path(args.config).read_text())
@@ -250,7 +255,7 @@ def main() -> int:
             wl = attach(wl)
             if workloads:
                 workloads = [attach(w) for w in workloads]
-            if args.qa_dataset and not args.duration_seconds and not args.full_dataset and args.requests_per_agent % len(wl['prompts']):
+            if args.qa_dataset and not args.duration_seconds and not args.full_dataset and not args.shared_questions and args.requests_per_agent % len(wl['prompts']):
                 print("QA coverage: requests-per-agent is not a multiple of the dataset size; "
                       "inspect unique_questions and dataset_questions in each trial.", flush=True)
         except (ValueError, OSError) as exc:
@@ -274,7 +279,8 @@ def main() -> int:
         validation_status='operator declarations; sensor scope and stability require Spark validation')
     measurement_protocol = dict(baseline_seconds=args.baseline_seconds,
         measurement_mode=('fixed_duration_logprobs_v1' if args.duration_seconds else
-                          'full_dataset_v1' if args.full_dataset else 'finite_pool'),
+                          'full_dataset_v1' if args.full_dataset else
+                          'shared_questions_v1' if args.shared_questions else 'finite_pool'),
         duration_seconds=args.duration_seconds,
         load_warmup_seconds=args.load_warmup_seconds if args.duration_seconds else 0,
         idle_seconds=args.idle_seconds, telemetry_interval_s=args.sample_interval,
@@ -456,7 +462,7 @@ def main() -> int:
                 label=r["rung"], out_path=str(out_path),
                 requests_per_agent=args.requests_per_agent,
                 duration_seconds=args.duration_seconds, load_warmup_seconds=args.load_warmup_seconds,
-                full_dataset=args.full_dataset,
+                full_dataset=args.full_dataset, shared_questions=args.shared_questions,
                 repeats=args.repeats, warmup_requests=args.warmup_requests,
                 seed=args.seed, resume=bool(args.resume), workloads=workloads,
                 idle_seconds=args.idle_seconds, telemetry_interval=args.sample_interval,

@@ -30,6 +30,11 @@ def build_commands(config, *, config_path, qa_dataset, repeats=None, requests=No
     duration = (study.get('duration_seconds', 0) if requests is None else 0) if duration_seconds is None else duration_seconds
     load_warmup = study.get('load_warmup_seconds', 30) if load_warmup_seconds is None else load_warmup_seconds
     full_dataset = study.get('full_dataset', False) and requests is None and not duration
+    # Shared questions keep their meaning under a pilot request override: the
+    # override then sets the questions per trial.
+    shared_questions = study.get('shared_questions', False) and not duration
+    if study.get('full_dataset') and study.get('shared_questions'):
+        raise ValueError('choose full_dataset or shared_questions, not both')
     if any(not math.isfinite(x) or x < 0 for x in (duration, load_warmup)):
         raise ValueError('duration and load warmup must be finite and nonnegative')
     if repetitions < 1 or request_count < 1:
@@ -76,6 +81,8 @@ def build_commands(config, *, config_path, qa_dataset, repeats=None, requests=No
             commands[-1] += ['--duration-seconds', str(duration), '--load-warmup-seconds', str(load_warmup)]
         if full_dataset:
             commands[-1] += ['--full-dataset']
+        if shared_questions:
+            commands[-1] += ['--shared-questions']
         if engine == 'vllm':
             commands[-1] += ['--validate-output-tokenizer']
     return commands, configurations, configurations * repetitions
