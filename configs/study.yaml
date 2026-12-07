@@ -1,7 +1,17 @@
 # Main study (5 concurrency levels, 30 trials each):
-#   llama.cpp: 2 models x 3 Unsloth GGUF representations          = 30 configurations
-#   vLLM:      Qwen official BF16 / Qwen FP8 / NVIDIA NVFP4 + DeepSeek BF16 = 20
-#   total 50 configurations, 1,500 trials.
+# Models (decided 2026-12-07): Qwen3.8-27B (dense), Gemma 4 26B-A4B (MoE) and
+# NVIDIA Nemotron 3.5 Lightning 30B-A3B (hybrid Mamba MoE).
+#   llama.cpp: 3 models x 3 Unsloth GGUF representations          = 45 configurations
+#   vLLM:      Qwen Unsloth BF16 / FP8 / NVFP4, Gemma Unsloth BF16 / NVFP4,
+#              Nemotron Unsloth BF16 + NVIDIA NVFP4                 = 35
+#   total 80 configurations, 2,400 trials.
+# Every artifact comes from Unsloth where Unsloth publishes one. Unsloth has no
+# Nemotron NVFP4, so NVIDIA's stays; no FP8 exists for Gemma or Nemotron.
+# Unsloth's BF16/FP8 safetensors are byte-identical to the publishers'; only
+# chat templates and tokenizer configs differ, and they render the study's
+# prompts identically. Unsloth's NVFP4 files are Unsloth's own recipes.
+# DeepSeek-R1-0528-Qwen3-8B ran in the first pilot; its config stays below so
+# those results remain readable, but it is no longer a study model.
 # The engines run DIFFERENT weight files except at BF16 (lossless GGUF conversion
 # vs publisher safetensors). vLLM's GGUF plugin cannot load Qwen3.8 and is slow on
 # quantized GGUF (docs/pilot-findings-vllm.md), so GGUF rows stay llama.cpp-only.
@@ -32,6 +42,13 @@ study:
   warmup_trials: 1
   # No artificial output-token cap; EOS, context capacity and request timeout apply.
   output_tokens: null
+  # Reasoning on for every model (decided 2026-12-07, reversing the same day's
+  # reasoning-off choice). Qwen3.8 and Nemotron reason by default; Gemma 4 does
+  # not, so enable_thinking=true is sent explicitly to make all three reason.
+  # Sent with every chat request on both engines and part of each trial's ID.
+  # With no output cap, trial length follows reasoning length: re-estimate the
+  # run time from the preflight's output token counts.
+  chat_template_kwargs: {enable_thinking: true}
   # Teacher-forced answer likelihood on the QA set, once per artifact before its
   # trials: answer perplexity and KL divergence to the BF16 reference
   # (src/edge_llm_pareto/likelihood.py; summarize with scripts/likelihood_report.py).
@@ -48,12 +65,17 @@ study:
   # publisher weights.
   model_rungs:
     qwen3.8-27b: [gguf-bf16, gguf-ud-q8_k_xl, gguf-ud-q4_k_xl]
-    deepseek-r1-0528-qwen3-8b: [gguf-bf16, gguf-ud-q8_k_xl, gguf-ud-q4_k_xl]
-  # vLLM: official safetensors only (publisher BF16, publisher FP8, NVIDIA NVFP4).
-  # DeepSeek has no official quantized checkpoint, so it contributes BF16 only.
+    gemma-4-26b-a4b: [gguf-bf16, gguf-ud-q8_k_xl, gguf-ud-q4_k_xl]
+    nemotron-3.5-lightning-30b-a3b: [gguf-bf16, gguf-ud-q8_k_xl, gguf-ud-q4_k_xl]
+  # vLLM: safetensors from Unsloth (BF16, FP8, NVFP4 where published).
+  # Gemma 4 has no FP8 anywhere: Unsloth BF16 + NVFP4. Nemotron 3.5 Lightning
+  # has no FP8 anywhere and no Unsloth NVFP4: Unsloth BF16 + NVIDIA NVFP4.
+  # The official `native-bf16`, `qwen-fp8` and `nvidia-nvfp4` (Qwen) rows stay
+  # configured: the first pilot ran them.
   native_vllm_rungs:
-    qwen3.8-27b: [native-bf16, qwen-fp8, nvidia-nvfp4]
-    deepseek-r1-0528-qwen3-8b: [native-bf16]
+    qwen3.8-27b: [unsloth-bf16, unsloth-fp8, unsloth-nvfp4]
+    gemma-4-26b-a4b: [unsloth-bf16, unsloth-nvfp4]
+    nemotron-3.5-lightning-30b-a3b: [unsloth-bf16, nvidia-nvfp4]
 # `revision` pins each Hugging Face repo to an immutable commit (checked
 # 2026-11-16). Unsloth re-uploads quants (Dynamic V3.1 on 2026-11-12), so never
 # follow `main` during collection. `linear_bits` only drives the memory planner:
@@ -82,6 +104,13 @@ models:
         # GGUF rows need the experimental vLLM GGUF plugin; kept only to
         # reproduce the pilot (Qwen3.8 GGUF does not load on vLLM).
         rungs:
+          # Study rows: Unsloth. BF16 and FP8 weights are byte-identical to Qwen's.
+          - {rung: unsloth-bf16, repo: unsloth/Qwen3.8-27B, revision: 3ea932cee0a432ae86e9c7826cbe8aef52323a28, linear_bits: 16, dtype: bfloat16}
+          - {rung: unsloth-fp8, repo: unsloth/Qwen3.8-27B-FP8, revision: d51e38f6f2b5877bb91e06ba231e41ffc63bde6f, linear_bits: 9.2, dtype: bfloat16}
+          # Unsloth Dynamic NVFP4 (compressed-tensors): NVFP4 MLPs, FP8 attention,
+          # lm_head and last 8 MLP layers; 23.4 GB including the vision tower.
+          - {rung: unsloth-nvfp4, repo: unsloth/Qwen3.8-27B-NVFP4, revision: f0b7c9e722f5565102fff8481c99e4d86ae099c7, linear_bits: 6.9, dtype: bfloat16}
+          # Official publisher rows, run in the first pilot; not study rows.
           - {rung: native-bf16, repo: Qwen/Qwen3.8-27B, revision: 37561816e66b5b9153b1b64c10968c18c1e6f4a0, linear_bits: 16, dtype: bfloat16}
           # Qwen's official FP8: fine-grained FP8, block size 128; 30.9 GB.
           - {rung: qwen-fp8, repo: Qwen/Qwen3.8-27B-FP8, revision: c3a462cc3d38cf351f3b26cbd763469eeb74ef81, linear_bits: 9.2, dtype: bfloat16}
@@ -90,13 +119,44 @@ models:
           # vision tower. The card recommends an FP8 KV cache; the study keeps
           # BF16 KV for every row. The card uses vLLM nightly: validate on Spark.
           - {rung: nvidia-nvfp4, repo: nvidia/Qwen3.8-27B-NVFP4, revision: 482ca0f3832238542f8f5295dde86b5f22711d80, linear_bits: 6.5, dtype: bfloat16}
-          # Optional comparison only (not in the study): Unsloth's NVFP4 recipe.
-          # Unsloth Dynamic NVFP4 (compressed-tensors): NVFP4 MLPs, FP8 attention,
-          # lm_head and last 8 MLP layers; 23.4 GB including the vision tower.
-          - {rung: unsloth-nvfp4, repo: unsloth/Qwen3.8-27B-NVFP4, revision: f0b7c9e722f5565102fff8481c99e4d86ae099c7, linear_bits: 6.9, dtype: bfloat16}
           - {rung: gguf-bf16, file: BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf, linear_bits: 16, dtype: float16}
           - {rung: gguf-ud-q8_k_xl, file: Qwen3.8-27B-UD-Q8_K_XL.gguf, linear_bits: 9.3, dtype: float16}
           - {rung: gguf-ud-q4_k_xl, file: Qwen3.8-27B-UD-Q4_K_XL.gguf, linear_bits: 5.2, dtype: float16}
+  # Google Gemma 4 26B-A4B instruct (2026-03): every layer has attention plus a
+  # dense MLP and a parallel MoE block (8 of 128 experts, ~4B active per token);
+  # 25.2B text parameters, plus a vision tower the planner does not count. 25
+  # of 30 layers use 1024-token sliding-window attention (fixed K/V per
+  # sequence); 5 global layers grow with context (hardware._gemma4). Reasoning
+  # is off by default in its template; the study sets enable_thinking=true
+  # for every model.
+  gemma-4-26b-a4b:
+    shape_from: google/gemma-4-26B-A4B-it
+    shape_revision: 4d7ae4984b7db7de8f8457170b3f1a419ee76d52
+    params: 25230000000
+    budget_note: "MoE with sliding-window attention: weights count all 128 experts (vision tower excluded); K/V on 5 global layers per token plus 1024-token windows on 25 layers per sequence. Validate against vLLM/llama.cpp startup logs on the Spark."
+    engine_rungs:
+      llama_cpp:
+        repo: unsloth/gemma-4-26B-A4B-it-GGUF
+        revision: c099eb48e663fd284577b04978a94ffccb261841
+        default_rung: gguf-ud-q4_k_xl
+        # Effective linear bits from file sizes (50.5 / 27.6 / 17.0 GB) over the
+        # planner's 24.5B block parameters with 16-bit embeddings.
+        rungs:
+          - {rung: gguf-bf16, file: BF16/gemma-4-26B-A4B-it-BF16-00001-of-00002.gguf, linear_bits: 16}
+          - {rung: gguf-ud-q8_k_xl, file: gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf, linear_bits: 8.5}
+          - {rung: gguf-ud-q4_k_xl, file: gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf, linear_bits: 5.1}
+      vllm:
+        repo: unsloth/gemma-4-26B-A4B-it-GGUF
+        revision: c099eb48e663fd284577b04978a94ffccb261841
+        default_rung: unsloth-bf16
+        rungs:
+          # Unsloth BF16: byte-identical weights to google/gemma-4-26B-A4B-it.
+          - {rung: unsloth-bf16, repo: unsloth/gemma-4-26B-A4B-it, revision: 60941ad6341d0b7af91277ff25c4175f08b56819, linear_bits: 16, dtype: bfloat16}
+          # Unsloth NVFP4 (compressed-tensors, mixed precision; vision tower left
+          # unquantized); 16.9 GB. Its card says to let vLLM choose the NVFP4
+          # kernel (Marlin is ~2x slower here), so no backend is forced.
+          - {rung: unsloth-nvfp4, repo: unsloth/gemma-4-26B-A4B-it-NVFP4, revision: 20df0542b1a86ce19f495ac2eca2c7c12bce82f9, linear_bits: 5.0, dtype: bfloat16}
+  # First-pilot model; not in the study (see the header).
   deepseek-r1-0528-qwen3-8b:
     shape_from: deepseek-ai/DeepSeek-R1-0528-Qwen3-8B
     shape_revision: 6e8885a6ff5c1dc5201574c8fd700323f23c25fa
@@ -119,7 +179,51 @@ models:
           # Qwen3 byte-level vocabulary; transformers 5.x then drops spaces and
           # newlines (prompts) and returns raw 'Ġ'/'Ċ' (answers). Same files at the
           # pinned revision, loaded as published (serve.prepare_tokenizer_override).
+          # Study row: Unsloth's re-save (same tensor names, dtypes and shapes;
+          # same vocabulary and merges). It still declares LlamaTokenizerFast,
+          # so it needs the same tokenizer-class fix as the official repo.
+          - {rung: unsloth-bf16, repo: unsloth/DeepSeek-R1-0528-Qwen3-8B, revision: af7f9f9fe78b97eee0304ceee2922ed23f5e92a4, linear_bits: 16, dtype: bfloat16, tokenizer_class_override: PreTrainedTokenizerFast}
+          # Official row, run in the first pilot; not a study row.
           - {rung: native-bf16, repo: deepseek-ai/DeepSeek-R1-0528-Qwen3-8B, revision: 6e8885a6ff5c1dc5201574c8fd700323f23c25fa, linear_bits: 16, dtype: bfloat16, tokenizer_class_override: PreTrainedTokenizerFast}
           - {rung: gguf-bf16, file: DeepSeek-R1-0528-Qwen3-8B-BF16.gguf, linear_bits: 16, dtype: float16}
           - {rung: gguf-ud-q8_k_xl, file: DeepSeek-R1-0528-Qwen3-8B-UD-Q8_K_XL.gguf, linear_bits: 10.5, dtype: float16}
           - {rung: gguf-ud-q4_k_xl, file: DeepSeek-R1-0528-Qwen3-8B-UD-Q4_K_XL.gguf, linear_bits: 5.0, dtype: float16}
+  # NVIDIA Nemotron 3.5 Lightning (2026-08): hybrid Mamba-2/attention MoE,
+  # 31.6B stored parameters, 6 of 128 routed experts (~3B) active per token.
+  # Only 6 of 52 layers are attention, so K/V is ~6 KiB/token plus ~47 MiB of
+  # fixed Mamba state per sequence (hardware._nemotron_h). Unlike Qwen and
+  # DeepSeek, decode reads only the active experts, so bandwidth-bound speed
+  # follows ~3B, not 31.6B, while memory still holds every expert. The chat
+  # template opens <think> in the prompt (reasoning on), like Qwen3.8.
+  nemotron-3.5-lightning-30b-a3b:
+    shape_from: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+    shape_revision: a9904d24bcc1d289a1950fa9d2b978c47cf903b9
+    params: 31580000000
+    budget_note: "Hybrid Mamba/attention MoE: weights count all 128 experts; K/V only on 6 attention layers plus fixed Mamba state per sequence. Validate against vLLM/llama.cpp startup logs on the Spark."
+    engine_rungs:
+      llama_cpp:
+        repo: unsloth/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF
+        revision: f2d3fe3694501008786e81e5f20360cbf715496a
+        default_rung: gguf-ud-q4_k_xl
+        # Effective linear bits from file sizes (65.9 / 38.6 / 25.5 GB) over the
+        # planner's 30.9B block parameters with 16-bit embeddings.
+        rungs:
+          - {rung: gguf-bf16, file: BF16/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16-00001-of-00002.gguf, linear_bits: 16}
+          - {rung: gguf-ud-q8_k_xl, file: NVIDIA-Nemotron-3.5-Lightning-30B-A3B-UD-Q8_K_XL.gguf, linear_bits: 9.6}
+          - {rung: gguf-ud-q4_k_xl, file: NVIDIA-Nemotron-3.5-Lightning-30B-A3B-UD-Q4_K_XL.gguf, linear_bits: 6.2}
+      vllm:
+        repo: unsloth/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF
+        revision: f2d3fe3694501008786e81e5f20360cbf715496a
+        default_rung: native-bf16
+        rungs:
+          # Study row: Unsloth BF16, byte-identical weights to NVIDIA's.
+          - {rung: unsloth-bf16, repo: unsloth/NVIDIA-Nemotron-3.5-Lightning-30B-A3B, revision: b7cbbf7c66478499d97f07b01dbb58d181576b22, linear_bits: 16, dtype: bfloat16}
+          # Official BF16: optional, not a study row.
+          - {rung: native-bf16, repo: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16, revision: a9904d24bcc1d289a1950fa9d2b978c47cf903b9, linear_bits: 16, dtype: bfloat16}
+          # NVIDIA ModelOpt NVFP4 ("Four Over Six"): NVFP4 routed/shared experts,
+          # FP8 Mamba projections; 21.6 GB. On GB10 the card runs it as W4A16
+          # through Marlin (weights 4-bit, activations 16-bit; not native FP4
+          # math) and recommends FP8 KV, prefix caching and DSpark speculative
+          # decoding. The study keeps only the kernel backend: BF16 KV, no
+          # prefix caching and no speculative decoding, as for every row.
+          - {rung: nvidia-nvfp4, repo: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4, revision: bee7596271d1495f6992ae224aefde4410e816b8, linear_bits: 5.2, dtype: bfloat16, vllm_args: [--moe-backend, marlin]}
