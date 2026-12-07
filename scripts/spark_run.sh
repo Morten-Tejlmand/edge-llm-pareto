@@ -9,6 +9,11 @@
 #   scripts/spark_run.sh pilot   # correctness check: every model and quantization on both
 #                                # engines once (concurrency 1, one trial, no warmup trial),
 #                                # then tokenizer, answer and likelihood checks (~2-3 h)
+#   scripts/spark_run.sh estimate  # the full study's exact settings (all 80 configurations,
+#                                  # warmup trial, idle windows, likelihood) with 2 trials each
+#                                  # instead of 30 (~11-14 h; ESTIMATE_TRIALS=n changes it), then
+#                                  # every check plus a full-study run-time estimate.
+#                                  # Resumable in results/estimate/.
 #   scripts/spark_run.sh full    # preflight + full study, 2,400 trials
 #   scripts/spark_run.sh vllm-check  # vLLM only: every vLLM row once (models in config order),
 #                                    # then tokenizer check, likelihood and QA summary
@@ -23,8 +28,8 @@
 set -euo pipefail
 
 MODE="${1:-pilot}"
-case "$MODE" in pilot|full|vllm-check) ;; *)
-  echo "Usage: $0 [pilot|full|vllm-check]" >&2; exit 2;; esac
+case "$MODE" in pilot|estimate|full|vllm-check) ;; *)
+  echo "Usage: $0 [pilot|estimate|full|vllm-check]" >&2; exit 2;; esac
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -323,6 +328,39 @@ EOF
     die "$MODE failed ($CHECK_BAD skipped/failed rows, $ANSWER_BAD trials failing the answer check); see $OUT."
   fi
   step "Done: every artifact passed. Results: $OUT   Log: $LOG"
+  exit 0
+fi
+
+# ---------------------------------------------------------------- run-time estimate
+# The study protocol unchanged except for the trial count, so per-trial cycle
+# times and fixed overhead (server starts, likelihood, warmup trials) carry over
+# to the full study. Same checks as the pilot, then scripts/estimate_runtime.py.
+if [ "$MODE" = "estimate" ]; then
+  OUT="results/estimate"
+  TRIALS="${ESTIMATE_TRIALS:-2}"
+  if ls "$OUT"/*.jsonl >/dev/null 2>&1; then
+    echo "Existing results in $OUT: resuming; completed trials will be skipped."
+    echo "The fixed-overhead estimate then covers only this session's part of the run."
+  fi
+  MONO() { "$PY" -c 'import time; print(time.monotonic())'; }
+  SESSION_START=$(MONO)
+  step "Estimate: every configuration at every concurrency level, $TRIALS trials (study settings otherwise)"
+  run_study "$OUT" --repeats "$TRIALS" --resume || echo "Some cells failed; continuing to the checks."
+  SESSION_END=$(MONO)
+  step "Estimate checks"
+  CHECK_BAD=$(skipped_rows "$OUT")
+  echo "Skipped/failed rows: $CHECK_BAD"
+  ANSWER_BAD=$(validate_answers "$OUT")
+  echo "Trials failing the answer check: $ANSWER_BAD"
+  report "$OUT"
+  step "Full-study run-time estimate"
+  "$PY" scripts/estimate_runtime.py "$OUT" --trials 30 \
+    --session-start "$SESSION_START" --session-end "$SESSION_END" --output "$OUT/report/runtime-estimate.json" \
+    || echo "Run-time estimate failed; see above."
+  if [ "$CHECK_BAD" != "0" ] || [ "$ANSWER_BAD" != "0" ]; then
+    die "estimate found problems ($CHECK_BAD skipped/failed rows, $ANSWER_BAD trials failing the answer check); see $OUT."
+  fi
+  step "Done: every configuration passed. Results: $OUT   Log: $LOG"
   exit 0
 fi
 
