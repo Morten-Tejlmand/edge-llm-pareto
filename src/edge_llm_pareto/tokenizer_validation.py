@@ -20,6 +20,11 @@ async def validate_vllm(*, base_url, model, reference, tasks, transport=None, ch
     async with httpx.AsyncClient(timeout=600, transport=transport) as client:
         for name, text in texts:
             ids = reference.encode(text)
+            # Gemma 4: BOS comes from the chat template, not the tokenizer, so
+            # vLLM's plain /tokenize omits it (chat requests and likelihood IDs
+            # include it). Compare the tokenizer itself, without that BOS.
+            if getattr(reference, 'template_bos', False) and ids[:1] == [reference.bos_id]:
+                ids = ids[1:]
             server_ids = await tokenize(client, 'vllm', base_url, model, text)
             if server_ids != ids:
                 mismatches.append(dict(case=name, kind='encode'))
@@ -39,7 +44,7 @@ async def validate_vllm(*, base_url, model, reference, tasks, transport=None, ch
             else:
                 body['prompt'] = 'The capital of France is'
             endpoint = base_url.rstrip('/') + ('/chat/completions' if chat else '/completions')
-            tokens, parts, usage = [], [], None
+            tokens, parts, reasoning_parts, usage = [], [], [], None
             if streaming:
                 body['stream_options'] = {'include_usage': True}
                 chunks = []
@@ -58,6 +63,7 @@ async def validate_vllm(*, base_url, model, reference, tasks, transport=None, ch
                     if chat:
                         message = choice.get('delta' if streaming else 'message') or {}
                         parts.append(message.get('content') or '')
+                        reasoning_parts.append(message.get('reasoning') or message.get('reasoning_content') or '')
                         tokens.extend(entry['token'] for entry in (choice.get('logprobs') or {}).get('content') or [])
                     else:
                         parts.append(choice.get('text') or '')
@@ -65,17 +71,22 @@ async def validate_vllm(*, base_url, model, reference, tasks, transport=None, ch
             # These are actual sampled IDs, not a re-tokenization of the text.
             ids = [int(token.removeprefix('token_id:')) for token in tokens
                    if isinstance(token, str) and token.startswith('token_id:')]
-            text = ''.join(parts)
+            text, reasoning = ''.join(parts), ''.join(reasoning_parts)
             mode = ('chat_' if chat else 'completion_') + ('stream' if streaming else 'nonstream')
             exact = bool(ids) and len(ids) == len(tokens)
+            decoded = reference.decode(ids) if exact else ''
+            # A server-side reasoning parser (Gemma 4) returns the thought channel
+            # as `reasoning` and drops its marker tokens: the IDs then decode to
+            # the reasoning followed by the answer text.
+            split_ok = bool(reasoning.strip()) and decoded.endswith(text) and reasoning.strip() in decoded
             if not exact:
                 mismatches.append(dict(case=mode, kind='missing_output_token_ids'))
-            elif reference.decode(ids) != text:
+            elif decoded != text and not split_ok:
                 mismatches.append(dict(case=mode, kind='generated_decode',
-                                       expected=reference.decode(ids), got=text))
+                                       expected=decoded, got=text, reasoning=reasoning))
             if not usage or usage.get('completion_tokens') != len(ids):
                 mismatches.append(dict(case=mode, kind='output_usage'))
-            generations.append(dict(mode=mode, text=text, token_ids=ids, usage=usage))
+            generations.append(dict(mode=mode, text=text, reasoning=reasoning, token_ids=ids, usage=usage))
     return dict(valid=not mismatches, reference=reference.identity(),
                 input_cases=len(texts), generations=generations, mismatches=mismatches)
 

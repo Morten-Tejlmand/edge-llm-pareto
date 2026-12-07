@@ -98,6 +98,9 @@ class ReferenceTokenizer:
         bos = bos.get('content') if isinstance(bos, dict) else bos
         self.bos_id = self.tokenizer.token_to_id(bos) if bos else None
         add_bos = config.get('add_bos_token')
+        # True when BOS comes only from the chat template: a server's plain
+        # /tokenize (vLLM) then omits it although every chat request has it.
+        self.template_bos = False
         if add_bos is None:
             # Gemma 4 omits add_bos_token; its chat template emits {{ bos_token }}
             # and llama.cpp's GGUF adds BOS. Without BOS Gemma is out of
@@ -108,8 +111,9 @@ class ReferenceTokenizer:
                     template = Path(hf_hub_download(repo, 'chat_template.jinja', revision=revision)).read_text()
                 except Exception:
                     template = ''
-            add_bos = 'bos_token' in str(template)
+            add_bos = self.template_bos = 'bos_token' in str(template)
         self.add_bos = bool(add_bos) and self.bos_id is not None
+        self.template_bos = self.template_bos and self.add_bos
 
     def encode(self, text):
         ids = self.tokenizer.encode(text, add_special_tokens=True).ids
