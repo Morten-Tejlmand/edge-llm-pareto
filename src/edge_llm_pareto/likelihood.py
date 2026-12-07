@@ -97,7 +97,19 @@ class ReferenceTokenizer:
         bos = config.get('bos_token')
         bos = bos.get('content') if isinstance(bos, dict) else bos
         self.bos_id = self.tokenizer.token_to_id(bos) if bos else None
-        self.add_bos = bool(config.get('add_bos_token')) and self.bos_id is not None
+        add_bos = config.get('add_bos_token')
+        if add_bos is None:
+            # Gemma 4 omits add_bos_token; its chat template emits {{ bos_token }}
+            # and llama.cpp's GGUF adds BOS. Without BOS Gemma is out of
+            # distribution (answer PPL ~10 instead of ~1.4 in the 2026-12-07 pilot).
+            template = config.get('chat_template') or ''
+            if not template:
+                try:
+                    template = Path(hf_hub_download(repo, 'chat_template.jinja', revision=revision)).read_text()
+                except Exception:
+                    template = ''
+            add_bos = 'bos_token' in str(template)
+        self.add_bos = bool(add_bos) and self.bos_id is not None
 
     def encode(self, text):
         ids = self.tokenizer.encode(text, add_special_tokens=True).ids
@@ -248,6 +260,8 @@ def load_or_build_tokens(cache_path, reference, tasks, *, base_model, dataset_sh
             raise ValueError(f'{cache} belongs to another model, dataset or format; delete it to rebuild')
         if reference is not None and frozen['tokenizer'] != reference.identity():
             raise ValueError(f'{cache} was built with another tokenizer revision; delete it to rebuild')
+        if reference is not None and frozen.get('bos_id') != (reference.bos_id if reference.add_bos else None):
+            raise ValueError(f'{cache} was built with different BOS handling; delete it to rebuild')
         return frozen
     if reference is None:
         raise ValueError('No frozen token IDs and no reference tokenizer to build them')

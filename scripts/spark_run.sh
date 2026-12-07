@@ -311,7 +311,7 @@ for path in sorted(glob.glob(f'{sys.argv[1]}/*.jsonl')):
         if row.get('skipped'):
             print(f"{row.get('model', '?'):<32}{row.get('engine', '?'):<11}{row['label']:<17}  SKIPPED: {row.get('reason')}")
             continue
-        if row.get('scenario') or 'qa_exact_match' not in row:
+        if row.get('scenario') not in (None, 'generation_load') or 'qa_exact_match' not in row:
             continue
         answer = next((r.get('raw_answer') or '' for r in row['request_results'] if r.get('ok')), '')
         print(f"{row['base_model']:<32}{row.get('engine', '?'):<11}{row['label']:<17}{row['qa_exact_match']:>7.2f}"

@@ -151,11 +151,17 @@ models:
         default_rung: unsloth-bf16
         rungs:
           # Unsloth BF16: byte-identical weights to google/gemma-4-26B-A4B-it.
-          - {rung: unsloth-bf16, repo: unsloth/gemma-4-26B-A4B-it, revision: 60941ad6341d0b7af91277ff25c4175f08b56819, linear_bits: 16, dtype: bfloat16}
+          # --reasoning-parser gemma4: vLLM drops Gemma's special <|channel>/<channel|>
+          # markers from the text, leaving reasoning and answer glued together
+          # (2026-12-07 pilot: correct answers scored 0). The parser returns the
+          # thought channel as `reasoning` and only the answer as content; output
+          # token counts still include the reasoning. llama.cpp keeps the markers
+          # and quality.extract_answer removes the block.
+          - {rung: unsloth-bf16, repo: unsloth/gemma-4-26B-A4B-it, revision: 60941ad6341d0b7af91277ff25c4175f08b56819, linear_bits: 16, dtype: bfloat16, vllm_args: [--reasoning-parser, gemma4]}
           # Unsloth NVFP4 (compressed-tensors, mixed precision; vision tower left
           # unquantized); 16.9 GB. Its card says to let vLLM choose the NVFP4
           # kernel (Marlin is ~2x slower here), so no backend is forced.
-          - {rung: unsloth-nvfp4, repo: unsloth/gemma-4-26B-A4B-it-NVFP4, revision: 20df0542b1a86ce19f495ac2eca2c7c12bce82f9, linear_bits: 5.0, dtype: bfloat16}
+          - {rung: unsloth-nvfp4, repo: unsloth/gemma-4-26B-A4B-it-NVFP4, revision: 20df0542b1a86ce19f495ac2eca2c7c12bce82f9, linear_bits: 5.0, dtype: bfloat16, vllm_args: [--reasoning-parser, gemma4]}
   # First-pilot model; not in the study (see the header).
   deepseek-r1-0528-qwen3-8b:
     shape_from: deepseek-ai/DeepSeek-R1-0528-Qwen3-8B

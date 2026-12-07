@@ -147,8 +147,15 @@ async def _one_request(client, model: str, wl: dict, seed: int, *, timed=False) 
                          getattr(delta, 'reasoning_content', None)) if delta else None
             if isinstance(reasoning, str) and reasoning:
                 reasoning_parts.append(reasoning)
+            else:
+                reasoning = None
             text = delta.content if delta else None
-            if not text:
+            if text:
+                content_parts.append(text)
+            # A server-side reasoning parser (Gemma 4 on vLLM) streams the
+            # reasoning outside `content`; it is still generated output, so
+            # TTFT and ITL count it exactly as when reasoning arrives as content.
+            if not (text or reasoning):
                 continue
             now = time.perf_counter()
             if ttft is None:
@@ -157,7 +164,6 @@ async def _one_request(client, model: str, wl: dict, seed: int, *, timed=False) 
                 itls.append(now - last)
             last = now
             n += 1
-            content_parts.append(text)
         total = time.perf_counter() - t0
         result = request_result(
             ok=n > 0 and (usage_tokens is None or usage_tokens > 0),

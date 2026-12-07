@@ -26,11 +26,20 @@ def corpus_bleu(predictions, references):
                 system_length=score.sys_len, reference_length=score.ref_len)
 
 
-ANSWER_EXTRACTION = 'think_blocks_v2'
+ANSWER_EXTRACTION = 'reasoning_blocks_v3'
+
+# (open, close) reasoning markers. Qwen3.8, Nemotron and DeepSeek use <think>;
+# Gemma 4 opens its thought channel with <|channel> and closes it with
+# <channel|> (both special tokens, kept in the text by llama.cpp).
+REASONING_MARKERS = (('<think>', '</think>'), ('<|channel>', '<channel|>'))
 
 
 def extract_answer(raw, finish_reason=None):
     """Remove leading reasoning blocks and return (answer, status).
+
+    v3 applies the v2 rules to every marker pair in ``REASONING_MARKERS``
+    (Gemma 4's ``<|channel>…<channel|>`` as well as ``<think>…</think>``);
+    answers without Gemma markers extract exactly as in v2.
 
     v2 handles two cases v1 (``leading_think_blocks_v1``) scored as wrong answers:
     - Prompt-opened reasoning: some chat templates (Qwen3.8 on vLLM) end the
@@ -42,14 +51,21 @@ def extract_answer(raw, finish_reason=None):
       reasoning, whether or not the opening tag was generated.
     """
     answer = raw.strip()
-    head, closed, _ = answer.partition('</think>')
-    if closed and '<think>' not in head:
-        answer = '<think>' + answer
-    while answer.startswith('<think>'):
-        end = answer.find('</think>', len('<think>'))
+    # The pair whose closing marker comes first decides the format.
+    found = [(answer.find(c), o, c) for o, c in REASONING_MARKERS if c in answer]
+    if found:
+        _, opening, closing = min(found)
+    else:
+        opening, closing = next(((o, c) for o, c in REASONING_MARKERS if answer.startswith(o)),
+                                REASONING_MARKERS[0])
+    head, closed, _ = answer.partition(closing)
+    if closed and opening not in head:
+        answer = opening + answer
+    while answer.startswith(opening):
+        end = answer.find(closing, len(opening))
         if end < 0:
             return '', 'incomplete_reasoning'
-        answer = answer[end + len('</think>'):].strip()
+        answer = answer[end + len(closing):].strip()
     if finish_reason == 'length' and not closed:
         return '', 'incomplete_reasoning'
     return answer, 'ok'

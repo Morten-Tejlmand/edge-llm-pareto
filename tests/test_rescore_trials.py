@@ -24,7 +24,7 @@ class RescoreTrialsTest(unittest.TestCase):
         row, changed = rescore_trials.rescore_row(trial('Need span.\n</think>\n\nDiepoldsau'))
         self.assertTrue(changed)
         self.assertEqual(row['qa_exact_match'], 1.0)
-        self.assertEqual(row['quality']['answer_extraction'], 'think_blocks_v2')
+        self.assertEqual(row['quality']['answer_extraction'], 'reasoning_blocks_v3')
         self.assertEqual(row['output_tok_s'], 10.0)
 
     def test_skipped_rows_pass_through_and_inputs_are_kept(self):

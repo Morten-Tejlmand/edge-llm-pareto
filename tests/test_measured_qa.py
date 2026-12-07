@@ -48,6 +48,9 @@ class MeasuredQATests(unittest.TestCase):
         self.assertEqual(result['raw_reasoning'], 'considering')
         self.assertEqual(result['finish_reason'], 'length')
         self.assertEqual(result['output_tokens'], 8)
+        # Reasoning streamed outside `content` still starts the clock: TTFT is
+        # the first generated token, and every chunk after it is an ITL sample.
+        self.assertEqual(len(result['itls_s']), 2)
 
     def test_chat_template_kwargs_are_sent_and_only_recorded_when_set(self):
         async def chunks():

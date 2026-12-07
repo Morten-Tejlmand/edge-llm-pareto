@@ -194,6 +194,43 @@ class LikelihoodTest(unittest.TestCase):
             lk.load_or_build_tokens(cache, other, TASKS, base_model='qwen3.8-27b',
                                     dataset_sha256=frozen['dataset_sha256'])
 
+    def test_frozen_tokens_reject_other_bos_handling(self):
+        self.run_engine('llama_cpp', 'gguf-bf16')
+        cache = next((self.dir / 'tokens').glob('*.json'))
+        frozen = json.loads(cache.read_text())
+        other = FakeReference()
+        other.add_bos = False
+        with self.assertRaises(ValueError):
+            lk.load_or_build_tokens(cache, other, TASKS, base_model='qwen3.8-27b',
+                                    dataset_sha256=frozen['dataset_sha256'])
+
+    def test_reference_tokenizer_bos_follows_config_then_chat_template(self):
+        from unittest import mock
+        from tokenizers import Tokenizer, models
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            tok = Tokenizer(models.WordLevel({'<bos>': 0, 'a': 1, '[UNK]': 2}, unk_token='[UNK]'))
+            tok.save(str(tmp / 'tokenizer.json'))
+
+            def build(config, template=None):
+                (tmp / 'tokenizer_config.json').write_text(json.dumps(config))
+                def download(repo, name, revision=None):
+                    if name == 'chat_template.jinja' and template is None:
+                        raise FileNotFoundError(name)
+                    if name == 'chat_template.jinja':
+                        (tmp / name).write_text(template)
+                    return str(tmp / name)
+                with mock.patch('huggingface_hub.hf_hub_download', download):
+                    return lk.ReferenceTokenizer('publisher/model', 'abc')
+
+            # Gemma 4: no add_bos_token, template emits {{ bos_token }}.
+            self.assertTrue(build({'bos_token': '<bos>'}, '{{- bos_token -}}{{ messages }}').add_bos)
+            self.assertTrue(build({'bos_token': '<bos>', 'chat_template': '{{ bos_token }}'}).add_bos)
+            # An explicit setting wins (DeepSeek: False although its template uses BOS).
+            self.assertFalse(build({'bos_token': '<bos>', 'add_bos_token': False}, '{{ bos_token }}').add_bos)
+            self.assertFalse(build({'bos_token': '<bos>'}, '{{ messages }}').add_bos)
+            self.assertFalse(build({'bos_token': '<bos>'}).add_bos)
+
     def test_compare_rejects_different_sequences(self):
         a = self.run_engine('llama_cpp', 'gguf-bf16')
         b = dict(copy.deepcopy(a), sequences_sha256='other')

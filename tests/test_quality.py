@@ -33,6 +33,12 @@ class BleuTests(unittest.TestCase):
         self.assertEqual(extract_answer('reasoning</think>\n<think>more</think>\nParis'), ('Paris', 'ok'))
         self.assertEqual(extract_answer('Paris'), ('Paris', 'ok'))
 
+    def test_gemma_channel_blocks_are_reasoning(self):
+        self.assertEqual(extract_answer('<|channel>thought\nThe passage says CBS.<channel|>CBS'), ('CBS', 'ok'))
+        self.assertEqual(extract_answer('<|channel>thought\nstill', 'length'), ('', 'incomplete_reasoning'))
+        self.assertEqual(extract_answer('<|channel>thought\nstill'), ('', 'incomplete_reasoning'))
+        self.assertEqual(extract_answer('thought\nprompt-opened<channel|>BBC Books'), ('BBC Books', 'ok'))
+
     def test_output_limit_before_reasoning_ends_is_incomplete(self):
         self.assertEqual(extract_answer('still thinking about it', 'length'), ('', 'incomplete_reasoning'))
         self.assertEqual(extract_answer('<think>still', 'length'), ('', 'incomplete_reasoning'))

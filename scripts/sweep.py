@@ -55,7 +55,8 @@ def matching_quality(quality, args, rung, revision):
         return None
     scorer = quality.get('scorer', '')
     if quality.get('failed') or not (scorer in ('normalized_exact_match_v1', 'normalized_exact_match_v2|leading_think_blocks_v1',
-                                                   'normalized_exact_match_v2|think_blocks_v2') or
+                                                   'normalized_exact_match_v2|think_blocks_v2',
+                                                   'normalized_exact_match_v2|reasoning_blocks_v3') or
                                     scorer.startswith('sacrebleu_corpus_v1|')):
         raise ValueError('Quality results contain failures or unsupported scoring')
     return quality
