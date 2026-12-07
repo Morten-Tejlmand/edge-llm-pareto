@@ -7,8 +7,8 @@
 #
 # Usage (from the repository root, ideally inside tmux):
 #   scripts/spark_run.sh pilot   # every artifact at concurrency 1,4,16, 5 trials
-#                                # (30 configurations, 150 trials, ~11 h estimate)
-#   scripts/spark_run.sh full    # preflight + full study, 1,500 trials (re-estimate from pilot)
+#                                # (45 configurations, 225 trials)
+#   scripts/spark_run.sh full    # preflight + full study, 2,400 trials (re-estimate from pilot)
 #   scripts/spark_run.sh vllm-check  # vLLM only: every vLLM row once (models in config order),
 #                                    # then tokenizer check, likelihood and QA summary
 #
@@ -267,12 +267,12 @@ for path in sorted(glob.glob(f'{sys.argv[1]}/*.jsonl')):
         name = f"{row.get('base_model')} {row.get('engine')} {row.get('label')} c={row.get('concurrency')}"
         ok = [r for r in row['request_results'] if r.get('ok')]
         symbols = sum(any(s in (r.get('raw_answer') or '') for s in ('Ġ', 'Ċ')) for r in ok)
-        leaked = sum('think>' in (r.get('answer') or '') for r in ok)
+        leaked = sum(any(t in (r.get('answer') or '') for t in ('think>', '<|channel>', '<channel|>')) for r in ok)
         if symbols or leaked:
             bad += 1
             print(f"  ANSWER CHECK FAILED {name}: {symbols} answers with raw tokenizer symbols, "
                   f"{leaked} with reasoning tags left in the scored answer", file=sys.stderr)
-            example = next((r for r in ok if 'think>' in (r.get('answer') or '') or 'Ġ' in (r.get('raw_answer') or '')), None)
+            example = next((r for r in ok if any(t in (r.get('answer') or '') for t in ('think>', '<|channel>', '<channel|>')) or 'Ġ' in (r.get('raw_answer') or '')), None)
             if example:
                 print(f"    e.g. answer: {(example.get('answer') or '')[-120:]!r}", file=sys.stderr)
         elif ok and row.get('qa_exact_match') == 0:
@@ -313,7 +313,7 @@ for path in sorted(glob.glob(f'{sys.argv[1]}/*.jsonl')):
         print(f"{row['base_model']:<28}{row['label']:<16}{row['qa_exact_match']:>7.2f}"
               f"{row['length_limited_requests']:>4}/{row['requests']:<4}  {answer[-70:]!r}")
 print("\nLook for: tokenizer encode/decode OK, no 'Ġ'/'Ċ' symbols in answers, and KL to")
-print("vLLM BF16 above 0 for qwen-fp8 / nvidia-nvfp4. One trial at c=1 is not a quality estimate.")
+print("vLLM BF16 above 0 for the FP8 and NVFP4 rows. One trial at c=1 is not a quality estimate.")
 EOF
   if [ "$CHECK_BAD" != "0" ] || [ "$ANSWER_BAD" != "0" ]; then
     die "vLLM check failed ($CHECK_BAD skipped/failed rows, $ANSWER_BAD trials failing the answer check); see $OUT."
@@ -345,10 +345,10 @@ if ls "$OUT"/*.jsonl >/dev/null 2>&1; then
   echo "Existing results in $OUT: resuming; completed trials will be skipped."
 fi
 if [ "$MODE" = "pilot" ]; then
-  step "Pilot: all models and quantizations, concurrency 1,4,16, 5 trials (~11 h estimate)"
+  step "Pilot: all models and quantizations, concurrency 1,4,16, 5 trials"
   run_study "$OUT" --concurrency 1,4,16 --repeats 5 --resume || echo "Some pilot cells failed; continuing to the report."
 else
-  step "Full study: 50 configurations x 30 trials"
+  step "Full study: 80 configurations x 30 trials"
   run_study "$OUT" --resume || echo "Some study cells failed; continuing to the report."
 fi
 

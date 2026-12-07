@@ -123,8 +123,13 @@ def vllm_server_command(model: str, *, revision: str, alias: str,
                         kv_cache_memory_bytes: int | None = None,
                         dtype: str = "bfloat16", quantization: str | None = None,
                         tokenizer: str | None = None,
-                        tokenizer_revision: str | None = None) -> list[str]:
+                        tokenizer_revision: str | None = None,
+                        extra_args: list[str] | None = None) -> list[str]:
     """Native vLLM serving; GGUF requires the separate vLLM GGUF plugin.
+
+    `extra_args` (a rung's `vllm_args`) carries publisher-required engine
+    options, e.g. a MoE kernel backend; they are appended last and recorded
+    with the command in the results.
 
     Leave compilation and continuous batching enabled. Explicit KV bytes honor
     the host-aware planner on unified memory; utilization alone uses GPU counters.
@@ -144,7 +149,7 @@ def vllm_server_command(model: str, *, revision: str, alias: str,
         cmd += ["--tokenizer", tokenizer]
         if not os.path.isdir(tokenizer):  # a local directory has no Hub revision
             cmd += ["--tokenizer-revision", tokenizer_revision or revision]
-    return cmd
+    return cmd + [str(a) for a in (extra_args or [])]
 
 
 def prepare_tokenizer_override(repo: str, revision: str, tokenizer_class: str,

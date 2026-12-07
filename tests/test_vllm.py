@@ -122,6 +122,58 @@ class VllmTests(unittest.TestCase):
         self.assertEqual(hardware.ModelShape.from_config(cfg, 'test'),
                          hardware.ModelShape.from_config({'text_config': cfg}, 'test'))
 
+    NEMOTRON_H = dict(  # NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16 config.json
+        model_type='nemotron_h', num_attention_heads=32, num_key_value_heads=2, head_dim=128,
+        num_hidden_layers=52, hidden_size=2688, vocab_size=131072, intermediate_size=1856,
+        tie_word_embeddings=False, mamba_num_heads=64, mamba_head_dim=64, n_groups=8,
+        ssm_state_size=128, conv_kernel=4, mamba_ssm_cache_dtype='float32',
+        moe_intermediate_size=1856, n_routed_experts=128, n_shared_experts=1,
+        moe_shared_expert_intermediate_size=3712,
+        hybrid_override_pattern='MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME')
+
+    def test_nemotron_h_counts_all_experts_and_only_attention_kv(self):
+        shape = hardware.ModelShape.from_config(self.NEMOTRON_H, 'nemotron')
+        # NVIDIA publishes 31.6B total parameters; the dense formula gave 2.7B.
+        self.assertAlmostEqual(shape.total_params / 1e9, 31.6, delta=0.1)
+        self.assertEqual(shape.kv_layers, 6)
+        self.assertEqual(shape.kv_bytes_per_token(), 6 * 2 * 128 * 2 * 2)
+        self.assertAlmostEqual(shape.state_bytes / 2**20, 46.8, delta=0.5)
+        listed = dict(self.NEMOTRON_H, layers_block_type=[
+            {'M': 'mamba', '*': 'attention', 'E': 'moe'}[c] for c in self.NEMOTRON_H['hybrid_override_pattern']])
+        del listed['hybrid_override_pattern']
+        self.assertEqual(hardware.ModelShape.from_config(listed, 'nemotron'), shape)
+
+    GEMMA4 = dict(  # unsloth/gemma-4-26B-A4B-it text_config
+        model_type='gemma4_text', num_attention_heads=16, num_key_value_heads=8, head_dim=256,
+        global_head_dim=512, num_global_key_value_heads=2, attention_k_eq_v=True,
+        num_hidden_layers=30, hidden_size=2816, vocab_size=262144, intermediate_size=2112,
+        tie_word_embeddings=True, enable_moe_block=True, num_experts=128, moe_intermediate_size=704,
+        sliding_window=1024, layer_types=(['sliding_attention'] * 5 + ['full_attention']) * 5)
+
+    def test_gemma4_counts_experts_and_sliding_window_kv(self):
+        shape = hardware.ModelShape.from_config({'text_config': self.GEMMA4, 'model_type': 'gemma4'}, 'gemma')
+        # Google: 25.2B parameters; the dense formula gave 2.3B.
+        self.assertAlmostEqual(shape.total_params / 1e9, 25.2, delta=0.1)
+        self.assertEqual(shape.kv_layers, 5)
+        self.assertEqual(shape.kv_bytes_per_token(), 5 * 2 * 512 * 2 * 2)  # global layers only
+        self.assertEqual(shape.state_bytes, 25 * 1024 * 8 * 256 * 2 * 2)  # sliding windows per sequence
+
+    def test_recurrent_state_limits_concurrency(self):
+        shape = hardware.ModelShape.from_config(self.NEMOTRON_H, 'nemotron')
+        gpu = hardware.Gpu('GB10', 131072, 0, '12.1', unified_memory=True)
+        b = hardware.budget(shape, gpu, 'bf16', linear_bits=16)
+        per_sequence = 8192 * shape.kv_bytes_per_token() + shape.state_bytes
+        self.assertEqual(b.concurrency_at(8192), b.kv_mib * hardware.MIB // per_sequence)
+        self.assertLess(b.concurrency_at(8192), b.kv_tokens // 8192)
+        # A 31.6B BF16 model must not be planned as ~5 GiB of weights.
+        self.assertGreater(b.weights_mib, 58_000)
+
+    def test_rung_vllm_args_are_appended(self):
+        cmd = serve.vllm_server_command('org/model', revision='abc', alias='a',
+                                        extra_args=['--moe-backend', 'marlin'])
+        self.assertEqual(cmd[-2:], ['--moe-backend', 'marlin'])
+        self.assertNotIn('--moe-backend', serve.vllm_server_command('org/model', revision='abc', alias='a'))
+
     def test_variability_uses_sample_sd_and_trial_count(self):
         base = dict(config_id='one', energy_valid=True, token_counts_exact=True,
                     failed=0, output_tok_s=10., latency_s_p95=1., ttft_s_p95=.1,

@@ -49,6 +49,23 @@ class MeasuredQATests(unittest.TestCase):
         self.assertEqual(result['finish_reason'], 'length')
         self.assertEqual(result['output_tokens'], 8)
 
+    def test_chat_template_kwargs_are_sent_and_only_recorded_when_set(self):
+        async def chunks():
+            yield SimpleNamespace(usage=SimpleNamespace(completion_tokens=1, prompt_tokens=4),
+                choices=[SimpleNamespace(delta=SimpleNamespace(content='Paris'), finish_reason='stop')])
+        self.assertNotIn('chat_template_kwargs', bench.make_workload())  # earlier config IDs unchanged
+        wl = bench.make_workload(chat_template_kwargs={'enable_thinking': False})
+        client = Mock()
+        client.chat.completions.create = AsyncMock(side_effect=lambda **kw: chunks())
+        asyncio.run(bench._one_request(client, 'model', wl, 0))
+        sent = client.chat.completions.create.call_args.kwargs
+        self.assertEqual(sent['extra_body'], {'chat_template_kwargs': {'enable_thinking': False}})
+        client.chat.completions.create.reset_mock()
+        asyncio.run(bench._one_request(client, 'model', bench.make_workload(), 0))
+        self.assertNotIn('extra_body', client.chat.completions.create.call_args.kwargs)
+        with self.assertRaises(ValueError):
+            bench.make_workload(chat_template_kwargs='enable_thinking=false')
+
     def test_concurrent_repeats_failures_and_truncation_are_scored_after_monitor_stops(self):
         events = []
         class Power:

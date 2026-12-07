@@ -21,8 +21,8 @@ def build_commands(config, *, config_path, qa_dataset, repeats=None, requests=No
     """Return (commands, configurations, trials) for the GGUF matrix plus native vLLM rows.
 
     `model_rungs` lists GGUF artifacts, run on every engine in `gguf_engines`
-    (default: all `engines`). `native_vllm_rungs` adds vLLM-only rows (publisher
-    BF16, official quantized safetensors), which use different weight files.
+    (default: all `engines`). `native_vllm_rungs` adds vLLM-only safetensors rows
+    (BF16 and quantized), which use different weight files.
     """
     study = config['study']
     repetitions = study['repeats'] if repeats is None else repeats
@@ -83,6 +83,8 @@ def build_commands(config, *, config_path, qa_dataset, repeats=None, requests=No
             commands[-1] += ['--full-dataset']
         if shared_questions:
             commands[-1] += ['--shared-questions']
+        if study.get('chat_template_kwargs') is not None:
+            commands[-1] += ['--chat-template-kwargs', json.dumps(study['chat_template_kwargs'])]
         if engine == 'vllm':
             commands[-1] += ['--validate-output-tokenizer']
     return commands, configurations, configurations * repetitions

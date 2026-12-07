@@ -5,7 +5,7 @@ Reads the *.likelihood.json files written by sweep.py (--likelihood-dataset) and
 per model, compares every artifact with two BF16 references:
 
   same-engine BF16   quantization loss within one engine (llama.cpp gguf-bf16,
-                     vLLM native-bf16)
+                     vLLM unsloth-bf16; the study's 16-bit row)
   llama.cpp BF16     one common reference for all rows of a model; for vLLM BF16
                      it is the cross-engine same-weights check (should be ~0)
 
@@ -34,8 +34,19 @@ COMMON_REFERENCE_ENGINE = 'llama_cpp'
 
 
 def bf16_labels(config, model, engine):
+    """16-bit rows of this model/engine; the study's own row when the study lists one.
+
+    A results folder can also hold optional or earlier rows (e.g. the official
+    `native-bf16` beside the Unsloth `unsloth-bf16` study row); preferring the
+    study's row keeps the reference unambiguous.
+    """
     rungs = config['models'][model]['engine_rungs'].get(engine, {}).get('rungs', [])
-    return {r['rung'] for r in rungs if r['linear_bits'] == 16}
+    sixteen = {r['rung'] for r in rungs if r['linear_bits'] == 16}
+    study = config.get('study') or {}
+    listed = set((study.get('native_vllm_rungs') or {}).get(model, [])) if engine == 'vllm' else set()
+    if engine in study.get('gguf_engines', study.get('engines', [])):
+        listed |= set((study.get('model_rungs') or {}).get(model, []))
+    return (sixteen & listed) or sixteen
 
 
 def latest(records):

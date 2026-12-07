@@ -22,14 +22,25 @@ from .gsmm import power_record, measure_reference, adjusted_energy, scope_energy
 from .results import read_records
 
 
-def make_workload(prompt_tokens=2000, max_output_tokens=None, temperature=0.0):
-    """Build the settings dictionary used by requests and saved results."""
+def make_workload(prompt_tokens=2000, max_output_tokens=None, temperature=0.0,
+                  chat_template_kwargs=None):
+    """Build the settings dictionary used by requests and saved results.
+
+    `chat_template_kwargs` (e.g. ``{"enable_thinking": False}``) is sent with
+    every chat request; both llama-server and vLLM pass it to the model's chat
+    template. Omitted when unset so earlier results keep their config IDs.
+    """
     if max_output_tokens is not None and (not isinstance(max_output_tokens, int) or
                                           isinstance(max_output_tokens, bool) or max_output_tokens <= 0):
         raise ValueError("max_output_tokens must be a positive integer or null")
-    return dict(prompt_tokens=prompt_tokens, max_output_tokens=max_output_tokens,
-                output_limit_policy="explicit_cap_or_eos_or_context" if max_output_tokens is not None else "eos_or_context",
-                temperature=temperature)
+    wl = dict(prompt_tokens=prompt_tokens, max_output_tokens=max_output_tokens,
+              output_limit_policy="explicit_cap_or_eos_or_context" if max_output_tokens is not None else "eos_or_context",
+              temperature=temperature)
+    if chat_template_kwargs is not None:
+        if not isinstance(chat_template_kwargs, dict):
+            raise ValueError("chat_template_kwargs must be a mapping")
+        wl["chat_template_kwargs"] = dict(chat_template_kwargs)
+    return wl
 
 
 def trial_questions(n_questions: int, per_trial: int, seed: int, trial: int) -> list[int]:
@@ -98,6 +109,8 @@ async def _one_request(client, model: str, wl: dict, seed: int, *, timed=False) 
         )
         if wl.get("max_output_tokens") is not None:
             kwargs["max_tokens"] = wl["max_output_tokens"]
+        if wl.get("chat_template_kwargs"):
+            kwargs["extra_body"] = {"chat_template_kwargs": wl["chat_template_kwargs"]}
         if timed:
             # One logprob entry per generated token, even when a stream chunk
             # bundles tokens. Never substitute chunk counts for window tokens.

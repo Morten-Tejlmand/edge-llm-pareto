@@ -106,6 +106,8 @@ def main() -> int:
     ap.add_argument("--runtime-description", help="separate server stack versions or pinned container digest")
     ap.add_argument("--session-note", help="operating conditions and external activity observations")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--chat-template-kwargs", type=json.loads, default=None,
+                    help='JSON object sent with every chat request, e.g. \'{"enable_thinking": false}\'')
     ap.add_argument("--workloads", help="YAML list of prompt_tokens/max_output_tokens/temperature mappings; default uncapped")
     ap.add_argument("--resume", help="append to this existing result JSONL, skipping successful trial IDs")
     ap.add_argument("--target", choices=["gb10", "jetson"], default="gb10")
@@ -198,7 +200,8 @@ def main() -> int:
     workloads = None
     if args.workloads:
         try:
-            workloads = [make_workload(**w) for w in yaml.safe_load(Path(args.workloads).read_text())]
+            workloads = [make_workload(**{"chat_template_kwargs": args.chat_template_kwargs, **w})
+                         for w in yaml.safe_load(Path(args.workloads).read_text())]
             if not workloads or any(w["prompt_tokens"] <= 0 or
                 (not (args.prompt_dataset or args.qa_dataset) and w["prompt_tokens"] + (w["max_output_tokens"] or 1) + 64 > args.context) for w in workloads):
                 raise ValueError("workloads must be positive and fit the context")
@@ -244,7 +247,8 @@ def main() -> int:
     if model_cfg.get("budget_note"):
         print(f"Memory estimate: {model_cfg['budget_note']}")
     shape = ModelShape.from_hf(model_cfg["shape_from"])
-    wl = make_workload(prompt_tokens=args.prompt_tokens, max_output_tokens=args.output_tokens)
+    wl = make_workload(prompt_tokens=args.prompt_tokens, max_output_tokens=args.output_tokens,
+                       chat_template_kwargs=args.chat_template_kwargs)
 
     if args.prompt_dataset or args.qa_dataset:
         from edge_llm_pareto.workloads import attach_prompts, attach_qa
@@ -393,6 +397,7 @@ def main() -> int:
                 quantization="gguf" if gguf else r.get("quantization"),
                 tokenizer=tokenizer_repo if gguf else tokenizer_dir,
                 tokenizer_revision=tokenizer_revision,
+                extra_args=r.get("vllm_args"),
             )
         log_path = str(results_dir / f"serve-{args.model}-{args.engine}-{r['rung']}-{stamp}.log")
         print(f"   $ {' '.join(cmd)}")
@@ -426,7 +431,7 @@ def main() -> int:
                 try:
                     validation = asyncio.run(check_running_server(base_url=h.base_url, model=served_model,
                         tokenizer_repo=args.likelihood_tokenizer[0], tokenizer_revision=args.likelihood_tokenizer[1],
-                        tasks=wl.get('prompts', [])))
+                        tasks=wl.get('prompts', []), chat_template_kwargs=wl.get('chat_template_kwargs')))
                     validation_path = results_dir / f"{args.model}-{args.engine}-{r['rung']}-{stamp}.tokenizer.json"
                     validation_path.write_text(json.dumps(validation, ensure_ascii=False, indent=2))
                     if not validation['valid']:

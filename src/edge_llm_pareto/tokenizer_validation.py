@@ -6,7 +6,7 @@ import httpx
 from .likelihood import ReferenceTokenizer, tokenize, detokenize
 
 
-async def validate_vllm(*, base_url, model, reference, tasks, transport=None):
+async def validate_vllm(*, base_url, model, reference, tasks, transport=None, chat_template_kwargs=None):
     """Check every question/answer and independently decode generated token IDs.
 
     The diagnostic generations have a small budget; this is not the
@@ -34,6 +34,8 @@ async def validate_vllm(*, base_url, model, reference, tasks, transport=None):
                         logprobs=True if chat else 1, return_tokens_as_token_ids=True, stream=streaming)
             if chat:
                 body.update(messages=[dict(role='user', content='What is the capital of France?')], top_logprobs=0)
+                if chat_template_kwargs:
+                    body['chat_template_kwargs'] = chat_template_kwargs
             else:
                 body['prompt'] = 'The capital of France is'
             endpoint = base_url.rstrip('/') + ('/chat/completions' if chat else '/completions')
@@ -78,6 +80,8 @@ async def validate_vllm(*, base_url, model, reference, tasks, transport=None):
                 input_cases=len(texts), generations=generations, mismatches=mismatches)
 
 
-async def check_running_server(*, base_url, model, tokenizer_repo, tokenizer_revision, tasks):
+async def check_running_server(*, base_url, model, tokenizer_repo, tokenizer_revision, tasks,
+                               chat_template_kwargs=None):
     reference = ReferenceTokenizer(tokenizer_repo, tokenizer_revision)
-    return await validate_vllm(base_url=base_url, model=model, reference=reference, tasks=tasks)
+    return await validate_vllm(base_url=base_url, model=model, reference=reference, tasks=tasks,
+                               chat_template_kwargs=chat_template_kwargs)

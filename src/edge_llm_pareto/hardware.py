@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 MIB = 1024**2
 GIB = 1024**3
@@ -43,15 +43,20 @@ class ModelShape:
     vocab: int
     intermediate: int
     tied_embeddings: bool
+    # Set for architectures the dense formula below does not describe (hybrid
+    # Mamba/attention MoE such as nemotron_h). None keeps the dense estimate.
+    block_params: int | None = None       # all block linears, every expert included
+    kv_layers: int | None = None          # layers holding a K/V cache
+    state_bytes: int = 0                  # fixed recurrent state per sequence
 
     @classmethod
     def from_config(cls, cfg: dict, name: str) -> "ModelShape":
         # Multimodal checkpoints keep the language architecture in text_config.
-        # Hybrid attention is approximated as full attention at every layer;
-        # recurrent-state/vision allocations still need runtime validation.
+        # Qwen-style hybrid attention is approximated as full attention at every
+        # layer; recurrent-state/vision allocations still need runtime validation.
         cfg = cfg.get("text_config", cfg)
         heads = cfg["num_attention_heads"]
-        return cls(
+        shape = cls(
             name=name,
             layers=cfg["num_hidden_layers"],
             hidden=cfg["hidden_size"],
@@ -62,6 +67,11 @@ class ModelShape:
             intermediate=cfg["intermediate_size"],
             tied_embeddings=cfg.get("tie_word_embeddings", False),
         )
+        if cfg.get("model_type") == "nemotron_h":
+            shape = _nemotron_h(shape, cfg)
+        elif cfg.get("model_type") in ("gemma4", "gemma4_text"):
+            shape = _gemma4(shape, cfg)
+        return shape
 
     @classmethod
     def from_hf(cls, repo: str) -> "ModelShape":
@@ -79,6 +89,8 @@ class ModelShape:
     @property
     def linear_params(self) -> int:
         """Transformer-block linears -- the part a quantizer actually compresses."""
+        if self.block_params is not None:
+            return self.block_params
         attn_width = self.heads * self.head_dim   # != hidden_size on some models
         attn = (
             self.hidden * attn_width                             # q_proj
@@ -93,8 +105,70 @@ class ModelShape:
         return self.embedding_params + self.linear_params
 
     def kv_bytes_per_token(self, kv_dtype_bytes: int = 2) -> int:
-        """K and V, every layer. The number that sets the concurrency ceiling."""
-        return self.layers * self.kv_heads * self.head_dim * 2 * kv_dtype_bytes
+        """K and V, every attention layer. With `state_bytes`, sets the concurrency ceiling."""
+        layers = self.layers if self.kv_layers is None else self.kv_layers
+        return layers * self.kv_heads * self.head_dim * 2 * kv_dtype_bytes
+
+
+def _gemma4(shape: ModelShape, cfg: dict) -> ModelShape:
+    """Google Gemma 4 text stack: per layer, attention plus a dense gated MLP and,
+    with `enable_moe_block`, a parallel routed-expert block.
+
+    Sliding-window layers keep at most `sliding_window` tokens of K/V per
+    sequence (counted as fixed per-sequence state); full-attention layers use
+    `global_head_dim` and `num_global_key_value_heads` and grow with context.
+    `attention_k_eq_v` drops the global V projection, but K and V cache are both
+    counted (conservative). The vision/audio towers are not counted.
+    """
+    h, heads = shape.hidden, shape.heads
+    kinds = cfg["layer_types"]
+    g_dim = cfg.get("global_head_dim") or shape.head_dim
+    g_kv = cfg.get("num_global_key_value_heads") or shape.kv_heads
+    shared_kv = bool(cfg.get("attention_k_eq_v"))
+    sliding = 2 * h * heads * shape.head_dim + 2 * h * shape.kv_heads * shape.head_dim
+    full = 2 * h * heads * g_dim + h * g_kv * g_dim * (1 if shared_kv else 2)
+    mlp = 3 * h * shape.intermediate  # gated GELU
+    moe = 0
+    if cfg.get("enable_moe_block"):
+        experts = cfg["num_experts"]
+        moe = experts * 3 * h * cfg["moe_intermediate_size"] + h * experts
+    block = sum(full if k == "full_attention" else sliding for k in kinds) + len(kinds) * (mlp + moe)
+    window = cfg.get("sliding_window") or 0
+    n_sliding = sum(k != "full_attention" for k in kinds)
+    window_kv = n_sliding * window * shape.kv_heads * shape.head_dim * 2 * 2  # K and V, 16-bit
+    return replace(shape, block_params=block, kv_layers=len(kinds) - n_sliding,
+                   kv_heads=g_kv, head_dim=g_dim, state_bytes=window_kv)
+
+
+def _nemotron_h(shape: ModelShape, cfg: dict) -> ModelShape:
+    """NVIDIA Nemotron-H: each layer is Mamba-2, attention or (non-gated) MoE MLP.
+
+    Weights count every routed expert (all are stored; only some run per token).
+    Only attention layers hold K/V per token; each Mamba layer holds a fixed conv
+    and SSM state per sequence, whatever its length. MTP layers are not counted.
+    """
+    kinds = cfg.get("layers_block_type")
+    if not kinds:  # older configs: M = Mamba, * = attention, E = MoE, - = MLP
+        kinds = [{"M": "mamba", "*": "attention", "E": "moe", "-": "mlp"}[c]
+                 for c in cfg["hybrid_override_pattern"]]
+    h = shape.hidden
+    attn_width = shape.heads * shape.head_dim
+    attention = 2 * h * attn_width + 2 * h * shape.kv_heads * shape.head_dim
+    d_inner = cfg["mamba_num_heads"] * cfg["mamba_head_dim"]
+    groups_state = cfg["n_groups"] * cfg["ssm_state_size"]
+    mamba = h * (2 * d_inner + 2 * groups_state + cfg["mamba_num_heads"]) + d_inner * h
+    up_down = 2 * h  # relu2 MLPs have no gate projection
+    moe = (up_down * cfg["moe_intermediate_size"] * cfg["n_routed_experts"]
+           + up_down * cfg.get("moe_shared_expert_intermediate_size", 0) * cfg.get("n_shared_experts", 0)
+           + h * cfg["n_routed_experts"])
+    mlp = up_down * shape.intermediate
+    per_kind = dict(attention=attention, mamba=mamba, moe=moe, mlp=mlp)
+    ssm_dtype = 4 if cfg.get("mamba_ssm_cache_dtype", "float32") == "float32" else 2
+    mamba_state = (cfg["mamba_num_heads"] * cfg["mamba_head_dim"] * cfg["ssm_state_size"] * ssm_dtype
+                   + (d_inner + 2 * groups_state) * (cfg["conv_kernel"] - 1) * 2)
+    return replace(shape, block_params=sum(per_kind[k] for k in kinds),
+                   kv_layers=kinds.count("attention"),
+                   state_bytes=kinds.count("mamba") * mamba_state)
 
 
 @dataclass(frozen=True)
@@ -105,11 +179,17 @@ class Budget:
     kv_mib: int
     kv_tokens: int
     fits: bool
+    # Fixed recurrent state each sequence holds besides K/V (hybrid Mamba models).
+    state_bytes_per_sequence: int = 0
+    kv_bytes_per_token: int = 0
 
     def concurrency_at(self, context_tokens: int) -> int:
         """How many agents can hold `context_tokens` of KV simultaneously."""
         if not self.fits or context_tokens <= 0:
             return 0
+        if self.state_bytes_per_sequence:
+            per_sequence = context_tokens * self.kv_bytes_per_token + self.state_bytes_per_sequence
+            return self.kv_mib * MIB // per_sequence
         return self.kv_tokens // context_tokens
 
 
@@ -157,6 +237,8 @@ def budget(
         kv_mib=max(kv, 0),
         kv_tokens=max(kv, 0) * MIB // per_token,
         fits=kv > 0,
+        state_bytes_per_sequence=shape.state_bytes,
+        kv_bytes_per_token=per_token,
     )
 
 

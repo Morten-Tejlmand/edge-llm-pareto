@@ -202,18 +202,22 @@ class LikelihoodTest(unittest.TestCase):
 
     def test_report_uses_same_engine_and_llama_references(self):
         recs = {}
+        # The official native-bf16 row from the first pilot sits beside the
+        # Unsloth study row; the study's row is the reference.
         for engine, label, sharp in (('llama_cpp', 'gguf-bf16', 1), ('llama_cpp', 'gguf-ud-q4_k_xl', 1.5),
-                                     ('vllm', 'native-bf16', 1), ('vllm', 'nvidia-nvfp4', 1.3)):
+                                     ('vllm', 'unsloth-bf16', 1), ('vllm', 'native-bf16', 1),
+                                     ('vllm', 'unsloth-nvfp4', 1.3)):
             recs[('qwen3.8-27b', engine, label)] = self.run_engine(engine, label, sharp)
         rows = {(r['engine'], r['label']): r for r in report.build(recs, CONFIG)}
-        self.assertAlmostEqual(rows[('vllm', 'native-bf16')]['kl_to_llama_cpp_bf16'], 0, places=9)
-        self.assertEqual(rows[('vllm', 'nvidia-nvfp4')]['reference_engine_bf16'], 'vllm/native-bf16')
-        self.assertGreater(rows[('vllm', 'nvidia-nvfp4')]['kl_to_engine_bf16'], 0)
+        self.assertAlmostEqual(rows[('vllm', 'unsloth-bf16')]['kl_to_llama_cpp_bf16'], 0, places=9)
+        self.assertEqual(rows[('vllm', 'unsloth-nvfp4')]['reference_engine_bf16'], 'vllm/unsloth-bf16')
+        self.assertEqual(rows[('vllm', 'native-bf16')]['reference_engine_bf16'], 'vllm/unsloth-bf16')
+        self.assertGreater(rows[('vllm', 'unsloth-nvfp4')]['kl_to_engine_bf16'], 0)
         self.assertGreater(rows[('llama_cpp', 'gguf-ud-q4_k_xl')]['kl_to_engine_bf16'], 0)
 
         bundle = dict(rows=list(rows.values()))
-        bench = [dict(base_model='qwen3.8-27b', engine='vllm', label='nvidia-nvfp4', model_revision='rev'),
-                 dict(base_model='qwen3.8-27b', engine='vllm', label='qwen-fp8')]
+        bench = [dict(base_model='qwen3.8-27b', engine='vllm', label='unsloth-nvfp4', model_revision='rev'),
+                 dict(base_model='qwen3.8-27b', engine='vllm', label='unsloth-fp8')]
         attached = attach_likelihood(bench, bundle)
         self.assertGreater(attached[0]['likelihood']['kl_to_engine_bf16'], 0)
         self.assertIsNone(attached[1]['likelihood'])
