@@ -25,6 +25,7 @@
 #                                        if none is found, only llama.cpp is run
 #   HF_TOKEN=...                         Hugging Face token, if downloads need one
 #   ENGINES=llama_cpp                    run llama.cpp only, even if vLLM is installed
+#   MODELS=gemma-4-26b-a4b               pilot/vllm-check: only these models (comma-separated)
 set -euo pipefail
 
 MODE="${1:-pilot}"
@@ -295,6 +296,7 @@ if [ "$MODE" = "vllm-check" ] || [ "$MODE" = "pilot" ]; then
   # vllm-check: models with vLLM rows; pilot: every study model. Config order.
   KEY=$([ "$MODE" = "vllm-check" ] && echo native_vllm_rungs || echo model_rungs)
   CHECK_MODELS=$("$PY" -c "import yaml; print(' '.join(yaml.safe_load(open('configs/study.yaml'))['study']['$KEY']))")
+  if [ -n "${MODELS:-}" ]; then CHECK_MODELS="${MODELS//,/ }"; echo "MODELS: checking only $CHECK_MODELS"; fi
   for model in $CHECK_MODELS; do
     step "$MODE: $model, every artifact on $ENGINES, concurrency 1, one trial"
     run_study "$OUT" --models "$model" --concurrency 1 --repeats 1 --warmup-trials 0 \

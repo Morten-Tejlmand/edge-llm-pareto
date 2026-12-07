@@ -170,14 +170,23 @@ async def detokenize(client, engine, base_url, model, ids):
     return r.json()['prompt']
 
 
-async def check_tokenizer(client, engine, base_url, model, tasks, frozen, samples=TOKENIZER_CHECK_SAMPLES):
-    """Compare the server's encode/decode with the reference IDs on sample items."""
+async def check_tokenizer(client, engine, base_url, model, tasks, frozen, samples=TOKENIZER_CHECK_SAMPLES,
+                          template_bos=False):
+    """Compare the server's encode/decode with the reference IDs on sample items.
+
+    `template_bos`: the reference's BOS comes only from the chat template
+    (Gemma 4). vLLM's plain /tokenize then omits it, while llama.cpp's GGUF
+    adds it; scoring sends the frozen IDs (with BOS) either way.
+    """
     by_id = {t['id']: t for t in tasks}
     bos = frozen.get('bos_id')
     encode_mismatch, decode_mismatch = [], []
     for item in frozen['items'][:samples]:
         context, full = item_texts(by_id[item['id']])
-        if await tokenize(client, engine, base_url, model, context) != item['context_ids']:
+        expected = item['context_ids']
+        if template_bos and engine == 'vllm' and bos is not None and expected[:1] == [bos]:
+            expected = expected[1:]
+        if await tokenize(client, engine, base_url, model, context) != expected:
             encode_mismatch.append(item['id'])
         ids = item['context_ids'] + item['answer_ids']
         if bos is not None and ids and ids[0] == bos:
@@ -292,7 +301,8 @@ async def evaluate(*, base_url, engine, model, base_model, label, model_repo, mo
                                   dataset_sha256=dataset_sha)
     async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
         # Token IDs are sent directly, so the server tokenizer is checked, not used.
-        check = await check_tokenizer(client, engine, base_url, model, tasks, frozen)
+        check = await check_tokenizer(client, engine, base_url, model, tasks, frozen,
+                                      template_bos=getattr(reference, 'template_bos', False))
         scored = await score_items(client, engine, base_url, model, frozen['items'], top_k, concurrency)
     record = dict(schema_version=SCHEMA_VERSION, base_model=base_model, engine=engine, label=label,
                   model_repo=model_repo, model_revision=model_revision,

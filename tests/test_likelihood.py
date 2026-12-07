@@ -93,12 +93,25 @@ class LikelihoodTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_engine(self, engine, label, sharpness=1.0, top_k=3, **server):
+    def run_engine(self, engine, label, sharpness=1.0, top_k=3, reference=None, **server):
         return asyncio.run(lk.evaluate(
             base_url='http://fake/v1', engine=engine, model='m', base_model='qwen3.8-27b',
             label=label, model_repo='repo', model_revision='rev', dataset=self.dataset,
             tokens_dir=self.dir / 'tokens', output=self.dir / f'{engine}-{label}.likelihood.json',
-            reference=FakeReference(), top_k=top_k, transport=fake_server(engine, sharpness, **server)))
+            reference=reference or FakeReference(), top_k=top_k, transport=fake_server(engine, sharpness, **server)))
+
+    def test_template_bos_may_be_missing_only_from_vllm_tokenize(self):
+        # Gemma 4: BOS comes from the chat template, so vLLM's /tokenize omits it.
+        gemma = FakeReference()
+        gemma.template_bos = True
+        no_bos = lambda t: tokenize_text(t)[1:]
+        self.assertTrue(self.run_engine('vllm', 'unsloth-bf16', reference=gemma, encode=no_bos)
+                        ['tokenizer_matches_frozen_ids'])
+        # llama.cpp adds BOS from the GGUF: a missing BOS there is a real mismatch.
+        self.assertFalse(self.run_engine('llama_cpp', 'gguf-bf16', reference=gemma, encode=no_bos)
+                         ['tokenizer_check']['encode_ok'])
+        # Without template BOS, vLLM must match exactly.
+        self.assertFalse(self.run_engine('vllm', 'other', encode=no_bos)['tokenizer_check']['encode_ok'])
 
     def test_split_answer_requires_prefix(self):
         self.assertEqual(lk.split_answer([1, 2], [1, 2, 3, 4]), [3, 4])
