@@ -2,13 +2,14 @@
 # One-shot runner for the DGX Spark (GB10): setup, model download, then the
 # selected study run and report. Safe to re-run: every step reuses
 # what already exists (venv, llama.cpp build, Hugging Face cache), and an
-# interrupted pilot/full run continues from results/<mode>/, skipping
+# interrupted full run continues from results/full/, skipping
 # completed trials. vLLM is found automatically ($VLLM, PATH, ~/vllm-env, ...).
 #
 # Usage (from the repository root, ideally inside tmux):
-#   scripts/spark_run.sh pilot   # every artifact at concurrency 1,4,16, 5 trials
-#                                # (45 configurations, 225 trials)
-#   scripts/spark_run.sh full    # preflight + full study, 2,400 trials (re-estimate from pilot)
+#   scripts/spark_run.sh pilot   # correctness check: every model and quantization on both
+#                                # engines once (concurrency 1, one trial, no warmup trial),
+#                                # then tokenizer, answer and likelihood checks (~2-3 h)
+#   scripts/spark_run.sh full    # preflight + full study, 2,400 trials
 #   scripts/spark_run.sh vllm-check  # vLLM only: every vLLM row once (models in config order),
 #                                    # then tokenizer check, likelihood and QA summary
 #
@@ -281,17 +282,20 @@ print(bad)
 EOF
 }
 
-# ---------------------------------------------------------------- vLLM check
-if [ "$MODE" = "vllm-check" ]; then
-  OUT="results/vllm-check-$STAMP"
-  # Every model with vLLM rows in configs/study.yaml, in config order.
-  VLLM_MODELS=$("$PY" -c "import yaml; print(' '.join(yaml.safe_load(open('configs/study.yaml'))['study']['native_vllm_rungs']))")
-  for model in $VLLM_MODELS; do
-    step "vLLM check: $model, every vLLM row, concurrency 1, one trial"
-    run_study "$OUT" --models "$model" --concurrency 1 --repeats 1 \
+# ---------------------------------------------------------------- pilot / vLLM check
+# Correctness only, not measurement: each artifact starts, answers, tokenizes,
+# scores and computes likelihood. One c=1 trial per artifact, no warmup trial.
+if [ "$MODE" = "vllm-check" ] || [ "$MODE" = "pilot" ]; then
+  OUT="results/$MODE-$STAMP"
+  # vllm-check: models with vLLM rows; pilot: every study model. Config order.
+  KEY=$([ "$MODE" = "vllm-check" ] && echo native_vllm_rungs || echo model_rungs)
+  CHECK_MODELS=$("$PY" -c "import yaml; print(' '.join(yaml.safe_load(open('configs/study.yaml'))['study']['$KEY']))")
+  for model in $CHECK_MODELS; do
+    step "$MODE: $model, every artifact on $ENGINES, concurrency 1, one trial"
+    run_study "$OUT" --models "$model" --concurrency 1 --repeats 1 --warmup-trials 0 \
       || echo "Some $model cells failed; continuing."
   done
-  step "vLLM check summary"
+  step "$MODE summary"
   CHECK_BAD=$(skipped_rows "$OUT")
   echo "Skipped/failed rows: $CHECK_BAD"
   ANSWER_BAD=$(validate_answers "$OUT")
@@ -300,25 +304,25 @@ if [ "$MODE" = "vllm-check" ]; then
     || echo "No likelihood results; see the sweep output above."
   "$PY" - "$OUT" <<'EOF'
 import glob, json, sys
-print(f"\n{'model':<28}{'rung':<16}{'QA EM':>7}{'hit cap':>9}  first answer (raw, decoding check)")
+print(f"\n{'model':<32}{'engine':<11}{'rung':<17}{'QA EM':>7}{'hit cap':>9}  first answer (raw, decoding check)")
 for path in sorted(glob.glob(f'{sys.argv[1]}/*.jsonl')):
     for line in open(path):
         row = json.loads(line)
         if row.get('skipped'):
-            print(f"{row.get('model', '?'):<28}{row['label']:<16}  SKIPPED: {row.get('reason')}")
+            print(f"{row.get('model', '?'):<32}{row.get('engine', '?'):<11}{row['label']:<17}  SKIPPED: {row.get('reason')}")
             continue
         if row.get('scenario') or 'qa_exact_match' not in row:
             continue
         answer = next((r.get('raw_answer') or '' for r in row['request_results'] if r.get('ok')), '')
-        print(f"{row['base_model']:<28}{row['label']:<16}{row['qa_exact_match']:>7.2f}"
+        print(f"{row['base_model']:<32}{row.get('engine', '?'):<11}{row['label']:<17}{row['qa_exact_match']:>7.2f}"
               f"{row['length_limited_requests']:>4}/{row['requests']:<4}  {answer[-70:]!r}")
-print("\nLook for: tokenizer encode/decode OK, no 'Ġ'/'Ċ' symbols in answers, and KL to")
-print("vLLM BF16 above 0 for the FP8 and NVFP4 rows. One trial at c=1 is not a quality estimate.")
+print("\nLook for: tokenizer encode/decode OK, no 'Ġ'/'Ċ' symbols or reasoning text in answers,")
+print("and KL to BF16 above 0 for the quantized rows. One trial at c=1 is not a quality estimate.")
 EOF
   if [ "$CHECK_BAD" != "0" ] || [ "$ANSWER_BAD" != "0" ]; then
-    die "vLLM check failed ($CHECK_BAD skipped/failed rows, $ANSWER_BAD trials failing the answer check); see $OUT."
+    die "$MODE failed ($CHECK_BAD skipped/failed rows, $ANSWER_BAD trials failing the answer check); see $OUT."
   fi
-  step "Done: every vLLM row passed. Results: $OUT   Log: $LOG"
+  step "Done: every artifact passed. Results: $OUT   Log: $LOG"
   exit 0
 fi
 
@@ -329,7 +333,7 @@ fi
 if [ "$MODE" = "full" ] && [ "${SKIP_PREFLIGHT:-0}" != "1" ]; then
   step "Preflight: every configuration once at concurrency 1 (~1.5-2 h; SKIP_PREFLIGHT=1 skips)"
   PRE_DIR="results/preflight-$STAMP"
-  run_study "$PRE_DIR" --concurrency 1 --repeats 1 || echo "Some preflight cells failed."
+  run_study "$PRE_DIR" --concurrency 1 --repeats 1 --warmup-trials 0 || echo "Some preflight cells failed."
   BAD=$(skipped_rows "$PRE_DIR")
   [ "$BAD" = "0" ] || die "Preflight recorded $BAD skipped/failed rows; see $PRE_DIR. Fix them before the full study."
   BAD=$(validate_answers "$PRE_DIR")
@@ -344,13 +348,8 @@ OUT="results/$MODE"
 if ls "$OUT"/*.jsonl >/dev/null 2>&1; then
   echo "Existing results in $OUT: resuming; completed trials will be skipped."
 fi
-if [ "$MODE" = "pilot" ]; then
-  step "Pilot: all models and quantizations, concurrency 1,4,16, 5 trials"
-  run_study "$OUT" --concurrency 1,4,16 --repeats 5 --resume || echo "Some pilot cells failed; continuing to the report."
-else
-  step "Full study: 80 configurations x 30 trials"
-  run_study "$OUT" --resume || echo "Some study cells failed; continuing to the report."
-fi
+step "Full study: 80 configurations x 30 trials"
+run_study "$OUT" --resume || echo "Some study cells failed; continuing to the report."
 
 BAD=$(skipped_rows "$OUT")
 echo "Skipped/failed rows (including attempts before a resume): $BAD"

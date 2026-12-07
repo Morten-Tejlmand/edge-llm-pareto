@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / 'src'))
 
 def build_commands(config, *, config_path, qa_dataset, repeats=None, requests=None,
                    llama_server='llama-server', vllm='vllm', results_dir='results',
-                   duration_seconds=None, load_warmup_seconds=None):
+                   duration_seconds=None, load_warmup_seconds=None, warmup_trials=None):
     """Return (commands, configurations, trials) for the GGUF matrix plus native vLLM rows.
 
     `model_rungs` lists GGUF artifacts, run on every engine in `gguf_engines`
@@ -37,6 +37,8 @@ def build_commands(config, *, config_path, qa_dataset, repeats=None, requests=No
         raise ValueError('choose full_dataset or shared_questions, not both')
     if any(not math.isfinite(x) or x < 0 for x in (duration, load_warmup)):
         raise ValueError('duration and load warmup must be finite and nonnegative')
+    if warmup_trials is not None and warmup_trials < 0:
+        raise ValueError('warmup trials must be nonnegative')
     if repetitions < 1 or request_count < 1:
         raise ValueError('Repetitions and requests must be positive')
     gguf_engines = study.get('gguf_engines', study['engines'])
@@ -69,7 +71,7 @@ def build_commands(config, *, config_path, qa_dataset, repeats=None, requests=No
             '--concurrency', ','.join(map(str, config['concurrency'])),
             '--repeats', str(repetitions), '--requests-per-agent', str(request_count),
             '--warmup-requests', str(study['warmup_requests']),
-            '--warmup-trials', str(study.get('warmup_trials', 0)),
+            '--warmup-trials', str(study.get('warmup_trials', 0) if warmup_trials is None else warmup_trials),
             '--output-tokens', 'none' if study['output_tokens'] is None else str(study['output_tokens']),
             '--context', str(study['context']), '--server-parallel', str(study['server_parallel']),
             '--seed', str(study['seed']), '--gsmm', '--results-dir', str(results_dir),
@@ -165,6 +167,8 @@ def main():
     parser.add_argument('--requests-per-agent', type=int, help='override request count for a pilot')
     parser.add_argument('--duration-seconds', type=float, help='override timed trial duration; 0 selects finite pool')
     parser.add_argument('--load-warmup-seconds', type=float, help='override timed trial load warmup')
+    parser.add_argument('--warmup-trials', type=int,
+                        help='override discarded warmup trials per server start (pilot check: 0)')
     parser.add_argument('--llama-server', default='llama-server')
     parser.add_argument('--vllm', default='vllm')
     parser.add_argument('--results-dir', default=str(ROOT / 'results'))
@@ -196,7 +200,7 @@ def main():
         commands, configurations, trials = build_commands(config, config_path=config_path,
             qa_dataset=dataset, repeats=args.repeats, requests=args.requests_per_agent,
             duration_seconds=args.duration_seconds, load_warmup_seconds=args.load_warmup_seconds,
-            llama_server=args.llama_server, vllm=args.vllm, results_dir=args.results_dir)
+            warmup_trials=args.warmup_trials, llama_server=args.llama_server, vllm=args.vllm, results_dir=args.results_dir)
     except (ValueError, KeyError, OSError) as exc:
         parser.error(str(exc))
     if args.resume:

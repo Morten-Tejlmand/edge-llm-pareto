@@ -76,6 +76,17 @@ class StudyMatrixTest(unittest.TestCase):
         del config['study']['chat_template_kwargs']
         self.assertTrue(all('--chat-template-kwargs' not in c for c in build(config)[0]))
 
+    def test_warmup_trials_come_from_config_unless_overridden(self):
+        def warmups(commands):
+            return {c[c.index('--warmup-trials') + 1] for c in commands}
+        self.assertEqual(warmups(build(CONFIG)[0]), {str(CONFIG['study']['warmup_trials'])})
+        commands = qa_study.build_commands(CONFIG, config_path=CONFIG_PATH,
+                                           qa_dataset='qa.jsonl', warmup_trials=0)[0]
+        self.assertEqual(warmups(commands), {'0'})
+        with self.assertRaises(ValueError):
+            qa_study.build_commands(CONFIG, config_path=CONFIG_PATH,
+                                    qa_dataset='qa.jsonl', warmup_trials=-1)
+
     def test_every_sweep_scores_answer_likelihood(self):
         commands, _, _ = build(CONFIG)
         for c in commands:
