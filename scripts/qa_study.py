@@ -55,6 +55,10 @@ def build_commands(config, *, config_path, qa_dataset, repeats=None, requests=No
         if set(labels) & set(study['model_rungs'][model]):
             raise ValueError(f'native_vllm_rungs for {model} repeat GGUF matrix rungs')
         cells.append((model, 'vllm', labels))
+    # Model-major: every engine of one model before the next, in model_rungs
+    # order, so the run order of models is set by the config.
+    model_order = list(study['model_rungs'])
+    cells.sort(key=lambda cell: model_order.index(cell[0]))
     if not cells:
         raise ValueError('The study has no configurations')
     commands = []

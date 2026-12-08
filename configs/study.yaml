@@ -64,9 +64,11 @@ study:
   # llama.cpp: Unsloth GGUF. BF16 references are unquantized conversions of the
   # publisher weights.
   model_rungs:
+    # Run order: Qwen, then Nemotron, then Gemma (each on both engines). Gemma
+    # last: its reasoning loops make it the longest and least predictable.
     qwen3.8-27b: [gguf-bf16, gguf-ud-q8_k_xl, gguf-ud-q4_k_xl]
-    gemma-4-26b-a4b: [gguf-bf16, gguf-ud-q8_k_xl, gguf-ud-q4_k_xl]
     nemotron-3.5-lightning-30b-a3b: [gguf-bf16, gguf-ud-q8_k_xl, gguf-ud-q4_k_xl]
+    gemma-4-26b-a4b: [gguf-bf16, gguf-ud-q8_k_xl, gguf-ud-q4_k_xl]
   # vLLM: safetensors from Unsloth (BF16, FP8, NVFP4 where published).
   # Gemma 4 has no FP8 anywhere: Unsloth BF16 + NVFP4. Nemotron 3.5 Lightning
   # has no FP8 anywhere and no Unsloth NVFP4: Unsloth BF16 + NVIDIA NVFP4.
@@ -74,8 +76,8 @@ study:
   # configured: the first pilot ran them.
   native_vllm_rungs:
     qwen3.8-27b: [unsloth-bf16, unsloth-fp8, unsloth-nvfp4]
-    gemma-4-26b-a4b: [unsloth-bf16, unsloth-nvfp4]
     nemotron-3.5-lightning-30b-a3b: [unsloth-bf16, nvidia-nvfp4]
+    gemma-4-26b-a4b: [unsloth-bf16, unsloth-nvfp4]
 # `revision` pins each Hugging Face repo to an immutable commit (checked
 # 2026-11-16). Unsloth re-uploads quants (Dynamic V3.1 on 2026-11-12), so never
 # follow `main` during collection. `linear_bits` only drives the memory planner:
