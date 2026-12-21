@@ -5,6 +5,12 @@
 #   vLLM:      Qwen Unsloth BF16 / FP8 / NVFP4, Gemma Unsloth BF16 / NVFP4,
 #              Nemotron Unsloth BF16 + NVIDIA NVFP4                 = 35
 #   total 80 configurations, 2,400 trials.
+# Added 2026-12-21: Qwen3.5-9B (dense hybrid, same qwen3_5 architecture as
+# Qwen3.8), 16/8/4-bit on each engine, run last:
+#   llama.cpp: Unsloth GGUF BF16 / UD-Q8_K_XL / UD-Q4_K_XL           = 15
+#   vLLM:      Unsloth BF16 + RedHatAI FP8-dynamic / NVFP4            = 15
+#   with it, 110 configurations and 3,300 trials.
+# Run it alone with scripts/spark_run_qwen3.5-9b.sh.
 # Every artifact comes from Unsloth where Unsloth publishes one. Unsloth has no
 # Nemotron NVFP4, so NVIDIA's stays; no FP8 exists for Gemma or Nemotron.
 # Unsloth's BF16/FP8 safetensors are byte-identical to the publishers'; only
@@ -69,6 +75,7 @@ study:
     qwen3.8-27b: [gguf-bf16, gguf-ud-q8_k_xl, gguf-ud-q4_k_xl]
     nemotron-3.5-lightning-30b-a3b: [gguf-bf16, gguf-ud-q8_k_xl, gguf-ud-q4_k_xl]
     gemma-4-26b-a4b: [gguf-bf16, gguf-ud-q8_k_xl, gguf-ud-q4_k_xl]
+    qwen3.5-9b: [gguf-bf16, gguf-ud-q8_k_xl, gguf-ud-q4_k_xl]
   # vLLM: safetensors from Unsloth (BF16, FP8, NVFP4 where published).
   # Gemma 4 has no FP8 anywhere: Unsloth BF16 + NVFP4. Nemotron 3.5 Lightning
   # has no FP8 anywhere and no Unsloth NVFP4: Unsloth BF16 + NVIDIA NVFP4.
@@ -78,6 +85,9 @@ study:
     qwen3.8-27b: [unsloth-bf16, unsloth-fp8, unsloth-nvfp4]
     nemotron-3.5-lightning-30b-a3b: [unsloth-bf16, nvidia-nvfp4]
     gemma-4-26b-a4b: [unsloth-bf16, unsloth-nvfp4]
+    # Neither Unsloth nor Qwen publishes an FP8 or NVFP4 of Qwen3.5-9B; RedHatAI's
+    # LLM Compressor checkpoints are the vLLM-native 8- and 4-bit rows.
+    qwen3.5-9b: [unsloth-bf16, redhat-fp8, redhat-nvfp4]
 # `revision` pins each Hugging Face repo to an immutable commit (checked
 # 2026-11-16). Unsloth re-uploads quants (Dynamic V3.1 on 2026-11-12), so never
 # follow `main` during collection. `linear_bits` only drives the memory planner:
@@ -235,3 +245,42 @@ models:
           # decoding. The study keeps only the kernel backend: BF16 KV, no
           # prefix caching and no speculative decoding, as for every row.
           - {rung: nvidia-nvfp4, repo: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4, revision: bee7596271d1495f6992ae224aefde4410e816b8, linear_bits: 5.2, dtype: bfloat16, vllm_args: [--moe-backend, marlin]}
+  # Qwen3.5-9B (2026-03): same qwen3_5 hybrid architecture as Qwen3.8 (Gated
+  # DeltaNet linear attention on 3 of every 4 layers, full attention on 8 of 32),
+  # 9.65B stored parameters including the vision tower and MTP head. Reasoning
+  # on by default (the template opens <think>), like Qwen3.8. Revisions pinned
+  # 2026-12-21. linear_bits here are file size / BF16 file size x 16: the
+  # dense-attention planner undercounts this model's linears, so subtracting
+  # embeddings from file sizes (as for Gemma/Nemotron) gives implausibly low
+  # values; the ratio overestimates memory slightly, which is safe at 9B.
+  qwen3.5-9b:
+    shape_from: Qwen/Qwen3.5-9B
+    shape_revision: c202236235762e1c871ad0ccb60c8ee5ba337b9a
+    params: 9650000000
+    budget_note: "Hybrid text/vision model like Qwen3.8: linear-attention layers are estimated as full attention, so K/V is overestimated; recurrent state and vision allocations need Spark validation."
+    engine_rungs:
+      llama_cpp:
+        repo: unsloth/Qwen3.5-9B-GGUF
+        revision: 3885219b6810b007914f3a7950a8d1b469d598a5
+        default_rung: gguf-ud-q4_k_xl
+        # File sizes: 17.9 / 13.0 / 6.0 GB.
+        rungs:
+          - {rung: gguf-bf16, file: Qwen3.5-9B-BF16.gguf, linear_bits: 16}
+          - {rung: gguf-ud-q8_k_xl, file: Qwen3.5-9B-UD-Q8_K_XL.gguf, linear_bits: 11.6}
+          - {rung: gguf-ud-q4_k_xl, file: Qwen3.5-9B-UD-Q4_K_XL.gguf, linear_bits: 5.3}
+      vllm:
+        repo: unsloth/Qwen3.5-9B-GGUF
+        revision: 3885219b6810b007914f3a7950a8d1b469d598a5
+        default_rung: unsloth-bf16
+        rungs:
+          # Unsloth BF16: same weights as Qwen/Qwen3.5-9B (19.3 GB, both).
+          - {rung: unsloth-bf16, repo: unsloth/Qwen3.5-9B, revision: 005429cee5cb648998cf2b70eebdd83175989c9a, linear_bits: 16, dtype: bfloat16}
+          # RedHatAI FP8-dynamic (compressed-tensors, data-free): FP8 weights and
+          # dynamic per-token FP8 activations on the full-attention and MLP
+          # linears; linear-attention projections, lm_head, MTP and vision stay
+          # BF16; 14.0 GB.
+          - {rung: redhat-fp8, repo: RedHatAI/Qwen3.5-9B-FP8-dynamic, revision: b7b02b9b0e128b5961be3226ce85d71cd52a94a7, linear_bits: 11.6, dtype: bfloat16}
+          # RedHatAI NVFP4 (compressed-tensors, calibrated): NVFP4 block linears;
+          # lm_head, MTP and vision stay BF16; 9.4 GB. Its card suggests MTP
+          # speculative decoding; the study runs without it, as for every row.
+          - {rung: redhat-nvfp4, repo: RedHatAI/Qwen3.5-9B-NVFP4, revision: b75c54aad557742100efb3c1044ea79e65d48c65, linear_bits: 7.8, dtype: bfloat16}

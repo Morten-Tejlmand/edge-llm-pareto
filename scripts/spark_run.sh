@@ -9,12 +9,12 @@
 #   scripts/spark_run.sh pilot   # correctness check: every model and quantization on both
 #                                # engines once (concurrency 1, one trial, no warmup trial),
 #                                # then tokenizer, answer and likelihood checks (~2-3 h)
-#   scripts/spark_run.sh estimate  # the full study's exact settings (all 80 configurations,
+#   scripts/spark_run.sh estimate  # the full study's exact settings (all 110 configurations,
 #                                  # warmup trial, idle windows, likelihood) with 2 trials each
 #                                  # instead of 30 (~11-14 h; ESTIMATE_TRIALS=n changes it), then
 #                                  # every check plus a full-study run-time estimate.
 #                                  # Resumable in results/estimate/.
-#   scripts/spark_run.sh full    # preflight + full study, 2,400 trials
+#   scripts/spark_run.sh full    # preflight + full study, 3,300 trials (110 configurations)
 #   scripts/spark_run.sh vllm-check  # vLLM only: every vLLM row once (models in config order),
 #                                    # then tokenizer check, likelihood and QA summary
 #
@@ -25,7 +25,10 @@
 #                                        if none is found, only llama.cpp is run
 #   HF_TOKEN=...                         Hugging Face token, if downloads need one
 #   ENGINES=llama_cpp                    run llama.cpp only, even if vLLM is installed
-#   MODELS=gemma-4-26b-a4b               pilot/vllm-check: only these models (comma-separated)
+#   MODELS=gemma-4-26b-a4b               only these models (comma-separated), in every mode:
+#                                        downloads, preflight and study. estimate/full then
+#                                        write to results/<mode>-<models> instead of results/<mode>
+#                                        (scripts/spark_run_qwen3.5-9b.sh sets MODELS=qwen3.5-9b)
 set -euo pipefail
 
 MODE="${1:-pilot}"
@@ -35,15 +38,18 @@ case "$MODE" in pilot|estimate|full|vllm-check) ;; *)
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 STAMP="$(date +%Y%m%d-%H%M%S)"
+MODELS="${MODELS:-}"
+MODELS="${MODELS// /}"
+MODEL_TAG="${MODELS//,/+}"   # results/log suffix when MODELS is set
 LOG_DIR="$ROOT/results/runs"
 mkdir -p "$LOG_DIR"
-LOG="$LOG_DIR/spark_run-$MODE-$STAMP.log"
+LOG="$LOG_DIR/spark_run-$MODE${MODEL_TAG:+-$MODEL_TAG}-$STAMP.log"
 exec > >(tee -a "$LOG") 2>&1
 
 step() { printf '\n==== [%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 die()  { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
 
-step "Mode: $MODE  (log: $LOG)"
+step "Mode: $MODE${MODELS:+  models: $MODELS}  (log: $LOG)"
 [ -n "${TMUX:-}${STY:-}" ] || echo "Note: not inside tmux/screen; a dropped SSH session will stop the run."
 
 # ---------------------------------------------------------------- preflight
@@ -90,7 +96,7 @@ echo "Available memory: ${AVAIL_GB} GB"
 HF_CACHE="${HF_HOME:-$HOME/.cache/huggingface}"
 mkdir -p "$HF_CACHE"
 FREE_GB=$(df -Pk "$HF_CACHE" | awk 'NR==2 {print int($4/1024/1024)}')
-echo "Free disk at $HF_CACHE: ${FREE_GB} GB (models need ~140 GB)"
+echo "Free disk at $HF_CACHE: ${FREE_GB} GB (all models need ~220 GB; Qwen3.5-9B alone ~80 GB)"
 [ "$FREE_GB" -ge 150 ] || echo "Warning: less than 150 GB free; downloads already in the cache do not count again."
 
 # ---------------------------------------------------------------- python env
@@ -184,11 +190,17 @@ fi
 if [ "$MODE" != "vllm-check" ]; then
 step "Downloading pinned Unsloth GGUF files (reuses the Hugging Face cache)"
 "$PY" - <<'EOF'
-import sys, yaml
+import os, sys, yaml
 sys.path.insert(0, 'src')
 from edge_llm_pareto import serve
 cfg = yaml.safe_load(open('configs/study.yaml'))
+only = set(filter(None, os.environ.get('MODELS', '').split(',')))
+unknown = only - set(cfg['study']['model_rungs'])
+if unknown:
+    sys.exit(f"MODELS: unknown study models {sorted(unknown)}; available: {list(cfg['study']['model_rungs'])}")
 for model, rungs in cfg['study']['model_rungs'].items():
+    if only and model not in only:
+        continue
     engine = cfg['models'][model]['engine_rungs']['llama_cpp']
     files = {r['rung']: r['file'] for r in engine['rungs']}
     for rung in rungs:
@@ -201,10 +213,13 @@ step "Downloading pinned vLLM safetensors (reuses the Hugging Face cache)"
 # vLLM would otherwise download at server start, inside its startup timeout
 # (Qwen3.8-27B BF16 is 52 GB: 7 of its 10 minutes in the pilot).
 "$PY" - <<'EOF'
-import yaml
+import os, yaml
 from huggingface_hub import snapshot_download
 cfg = yaml.safe_load(open('configs/study.yaml'))
+only = set(filter(None, os.environ.get('MODELS', '').split(',')))
 for model, rungs in cfg['study']['native_vllm_rungs'].items():
+    if only and model not in only:
+        continue
     by_name = {r['rung']: r for r in cfg['models'][model]['engine_rungs']['vllm']['rungs']}
     for rung in rungs:
         r = by_name[rung]
@@ -214,7 +229,11 @@ for model, rungs in cfg['study']['native_vllm_rungs'].items():
 EOF
 fi
 
+export MODELS
 COMMON=(--engines "$ENGINES" --llama-server "$LLAMA_SERVER" --vllm "$VLLM")
+# estimate/full: MODELS restricts the whole study (preflight included).
+STUDY_SUBSET=()
+[ -n "$MODELS" ] && STUDY_SUBSET=(--models "$MODELS")
 
 run_study() {  # $1 = results dir, rest = extra qa_study arguments
   local dir="$1"; shift
@@ -296,7 +315,7 @@ if [ "$MODE" = "vllm-check" ] || [ "$MODE" = "pilot" ]; then
   # vllm-check: models with vLLM rows; pilot: every study model. Config order.
   KEY=$([ "$MODE" = "vllm-check" ] && echo native_vllm_rungs || echo model_rungs)
   CHECK_MODELS=$("$PY" -c "import yaml; print(' '.join(yaml.safe_load(open('configs/study.yaml'))['study']['$KEY']))")
-  if [ -n "${MODELS:-}" ]; then CHECK_MODELS="${MODELS//,/ }"; echo "MODELS: checking only $CHECK_MODELS"; fi
+  if [ -n "$MODELS" ]; then CHECK_MODELS="${MODELS//,/ }"; echo "MODELS: checking only $CHECK_MODELS"; fi
   for model in $CHECK_MODELS; do
     step "$MODE: $model, every artifact on $ENGINES, concurrency 1, one trial"
     run_study "$OUT" --models "$model" --concurrency 1 --repeats 1 --warmup-trials 0 \
@@ -338,7 +357,7 @@ fi
 # times and fixed overhead (server starts, likelihood, warmup trials) carry over
 # to the full study. Same checks as the pilot, then scripts/estimate_runtime.py.
 if [ "$MODE" = "estimate" ]; then
-  OUT="results/estimate"
+  OUT="results/estimate${MODEL_TAG:+-$MODEL_TAG}"
   TRIALS="${ESTIMATE_TRIALS:-2}"
   if ls "$OUT"/*.jsonl >/dev/null 2>&1; then
     echo "Existing results in $OUT: resuming; completed trials will be skipped."
@@ -347,7 +366,7 @@ if [ "$MODE" = "estimate" ]; then
   MONO() { "$PY" -c 'import time; print(time.monotonic())'; }
   SESSION_START=$(MONO)
   step "Estimate: every configuration at every concurrency level, $TRIALS trials (study settings otherwise)"
-  run_study "$OUT" --repeats "$TRIALS" --resume || echo "Some cells failed; continuing to the checks."
+  run_study "$OUT" "${STUDY_SUBSET[@]}" --repeats "$TRIALS" --resume || echo "Some cells failed; continuing to the checks."
   SESSION_END=$(MONO)
   step "Estimate checks"
   CHECK_BAD=$(skipped_rows "$OUT")
@@ -372,8 +391,8 @@ fi
 # first pilot's Qwen-on-vLLM one stops the run before the multi-day study.
 if [ "$MODE" = "full" ] && [ "${SKIP_PREFLIGHT:-0}" != "1" ]; then
   step "Preflight: every configuration once at concurrency 1 (~1.5-2 h; SKIP_PREFLIGHT=1 skips)"
-  PRE_DIR="results/preflight-$STAMP"
-  run_study "$PRE_DIR" --concurrency 1 --repeats 1 --warmup-trials 0 || echo "Some preflight cells failed."
+  PRE_DIR="results/preflight${MODEL_TAG:+-$MODEL_TAG}-$STAMP"
+  run_study "$PRE_DIR" "${STUDY_SUBSET[@]}" --concurrency 1 --repeats 1 --warmup-trials 0 || echo "Some preflight cells failed."
   BAD=$(skipped_rows "$PRE_DIR")
   [ "$BAD" = "0" ] || die "Preflight recorded $BAD skipped/failed rows; see $PRE_DIR. Fix them before the full study."
   BAD=$(validate_answers "$PRE_DIR")
@@ -384,12 +403,12 @@ fi
 # ---------------------------------------------------------------- main run
 # Fixed folder per mode: re-running the script continues an interrupted run
 # (completed trials are skipped). To start over, rename or delete the folder.
-OUT="results/$MODE"
+OUT="results/$MODE${MODEL_TAG:+-$MODEL_TAG}"
 if ls "$OUT"/*.jsonl >/dev/null 2>&1; then
   echo "Existing results in $OUT: resuming; completed trials will be skipped."
 fi
-step "Full study: 80 configurations x 30 trials"
-run_study "$OUT" --resume || echo "Some study cells failed; continuing to the report."
+step "Full study${MODELS:+ ($MODELS only)}: every configuration x 30 trials"
+run_study "$OUT" "${STUDY_SUBSET[@]}" --resume || echo "Some study cells failed; continuing to the report."
 
 BAD=$(skipped_rows "$OUT")
 echo "Skipped/failed rows (including attempts before a resume): $BAD"
