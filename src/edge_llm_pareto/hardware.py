@@ -69,7 +69,7 @@ class ModelShape:
         )
         if cfg.get("model_type") == "nemotron_h":
             shape = _nemotron_h(shape, cfg)
-        elif cfg.get("model_type") in ("gemma4", "gemma4_text"):
+        elif cfg.get("model_type") in ("gemma4", "gemma4_text", "gemma4_unified_text"):
             shape = _gemma4(shape, cfg)
         return shape
 

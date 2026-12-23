@@ -5,12 +5,13 @@
 #   vLLM:      Qwen Unsloth BF16 / FP8 / NVFP4, Gemma Unsloth BF16 / NVFP4,
 #              Nemotron Unsloth BF16 + NVIDIA NVFP4                 = 35
 #   total 80 configurations, 2,400 trials.
-# Added 2026-12-21: Qwen3.5-9B (dense hybrid, same qwen3_5 architecture as
-# Qwen3.8), 16/8/4-bit on each engine, run last:
+# Added 2026-12-23: Gemma 4 12B (dense; same family, chat template and
+# reasoning markers as Gemma 4 26B-A4B), run last. It replaces Qwen3.5-9B
+# (added 2026-12-21), whose reasoning looped; that config stays below, unused.
 #   llama.cpp: Unsloth GGUF BF16 / UD-Q8_K_XL / UD-Q4_K_XL           = 15
-#   vLLM:      Unsloth BF16 + RedHatAI FP8-dynamic / NVFP4            = 15
-#   with it, 110 configurations and 3,300 trials.
-# Run it alone with scripts/spark_run_qwen3.5-9b.sh.
+#   vLLM:      Unsloth BF16 / NVFP4 (no FP8 exists, as for the 26B)   = 10
+#   with it, 105 configurations and 3,150 trials.
+# Run it alone with scripts/spark_run_gemma-4-12b.sh.
 # Every artifact comes from Unsloth where Unsloth publishes one. Unsloth has no
 # Nemotron NVFP4, so NVIDIA's stays; no FP8 exists for Gemma or Nemotron.
 # Unsloth's BF16/FP8 safetensors are byte-identical to the publishers'; only
@@ -75,7 +76,7 @@ study:
     qwen3.8-27b: [gguf-bf16, gguf-ud-q8_k_xl, gguf-ud-q4_k_xl]
     nemotron-3.5-lightning-30b-a3b: [gguf-bf16, gguf-ud-q8_k_xl, gguf-ud-q4_k_xl]
     gemma-4-26b-a4b: [gguf-bf16, gguf-ud-q8_k_xl, gguf-ud-q4_k_xl]
-    qwen3.5-9b: [gguf-bf16, gguf-ud-q8_k_xl, gguf-ud-q4_k_xl]
+    gemma-4-12b: [gguf-bf16, gguf-ud-q8_k_xl, gguf-ud-q4_k_xl]
   # vLLM: safetensors from Unsloth (BF16, FP8, NVFP4 where published).
   # Gemma 4 has no FP8 anywhere: Unsloth BF16 + NVFP4. Nemotron 3.5 Lightning
   # has no FP8 anywhere and no Unsloth NVFP4: Unsloth BF16 + NVIDIA NVFP4.
@@ -85,9 +86,8 @@ study:
     qwen3.8-27b: [unsloth-bf16, unsloth-fp8, unsloth-nvfp4]
     nemotron-3.5-lightning-30b-a3b: [unsloth-bf16, nvidia-nvfp4]
     gemma-4-26b-a4b: [unsloth-bf16, unsloth-nvfp4]
-    # Neither Unsloth nor Qwen publishes an FP8 or NVFP4 of Qwen3.5-9B; RedHatAI's
-    # LLM Compressor checkpoints are the vLLM-native 8- and 4-bit rows.
-    qwen3.5-9b: [unsloth-bf16, redhat-fp8, redhat-nvfp4]
+    # Gemma 4 12B: like the 26B, no FP8 exists; Unsloth BF16 + NVFP4.
+    gemma-4-12b: [unsloth-bf16, unsloth-nvfp4]
 # `revision` pins each Hugging Face repo to an immutable commit (checked
 # 2026-11-16). Unsloth re-uploads quants (Dynamic V3.1 on 2026-11-12), so never
 # follow `main` during collection. `linear_bits` only drives the memory planner:
@@ -245,6 +245,46 @@ models:
           # decoding. The study keeps only the kernel backend: BF16 KV, no
           # prefix caching and no speculative decoding, as for every row.
           - {rung: nvidia-nvfp4, repo: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4, revision: bee7596271d1495f6992ae224aefde4410e816b8, linear_bits: 5.2, dtype: bfloat16, vllm_args: [--moe-backend, marlin]}
+  # Google Gemma 4 12B "Unified" instruct (2026-06): dense, 48 layers with
+  # attention plus a gated MLP (no MoE block); 11.96B stored parameters. 40 of
+  # 48 layers use 1024-token sliding-window attention, 8 global layers grow with
+  # context (hardware._gemma4; 16 KiB/token of K/V plus 320 MiB of windows per
+  # sequence). No separate vision/audio encoders: raw patches/waveforms enter
+  # through linear projections. Its chat template is byte-identical to the
+  # 26B-A4B's (same enable_thinking switch and <|channel> markers), so it takes
+  # the same --reasoning-parser gemma4. New architecture (gemma4_unified): needs
+  # vLLM >= 0.25 and a llama.cpp build recent enough to load it (Unsloth's GGUFs
+  # are from 2026-07). Revisions pinned 2026-12-23. linear_bits: BF16 from the
+  # planner (it predicts the BF16 file exactly); quantized rows as file size /
+  # BF16 file size x 16, which overestimates memory slightly (safe at 12B).
+  gemma-4-12b:
+    shape_from: google/gemma-4-12B-it
+    shape_revision: 43c9d014b231474fa7212dbb48a762566c2b255d
+    params: 11960000000
+    budget_note: "Dense Gemma 4 with sliding-window attention: K/V on 8 global layers per token plus 1024-token windows on 40 layers per sequence; audio/vision projections not counted. Validate against vLLM/llama.cpp startup logs on the Spark."
+    engine_rungs:
+      llama_cpp:
+        repo: unsloth/gemma-4-12b-it-GGUF
+        revision: fc034cfff751157913579611efad8462ac1be606
+        default_rung: gguf-ud-q4_k_xl
+        # File sizes: 23.8 / 13.6 / 7.4 GB.
+        rungs:
+          - {rung: gguf-bf16, file: gemma-4-12b-it-BF16.gguf, linear_bits: 16}
+          - {rung: gguf-ud-q8_k_xl, file: gemma-4-12b-it-UD-Q8_K_XL.gguf, linear_bits: 9.2}
+          - {rung: gguf-ud-q4_k_xl, file: gemma-4-12b-it-UD-Q4_K_XL.gguf, linear_bits: 4.9}
+      vllm:
+        repo: unsloth/gemma-4-12b-it-GGUF
+        revision: fc034cfff751157913579611efad8462ac1be606
+        default_rung: unsloth-bf16
+        rungs:
+          # Unsloth BF16: byte-identical weights to google/gemma-4-12B-it (same
+          # LFS hash, 23.9 GB).
+          - {rung: unsloth-bf16, repo: unsloth/gemma-4-12b-it, revision: 55cdba0740a9765956f49501f689a66b098feda3, linear_bits: 16, dtype: bfloat16, vllm_args: [--reasoning-parser, gemma4]}
+          # Unsloth NVFP4 (compressed-tensors, mixed precision): NVFP4 MLPs, FP8
+          # attention projections; 9.3 GB. NVIDIA publishes no NVFP4 for the
+          # 12B. As for the 26B, vLLM chooses the NVFP4 kernel (Marlin ~2x slower).
+          - {rung: unsloth-nvfp4, repo: unsloth/gemma-4-12b-it-NVFP4, revision: b1f649734b34aa5575b03d186abd1b9be3d0d5c4, linear_bits: 6.2, dtype: bfloat16, vllm_args: [--reasoning-parser, gemma4]}
+  # Dropped 2026-12-23 (reasoning looped); kept so any results stay readable.
   # Qwen3.5-9B (2026-03): same qwen3_5 hybrid architecture as Qwen3.8 (Gated
   # DeltaNet linear attention on 3 of every 4 layers, full attention on 8 of 32),
   # 9.65B stored parameters including the vision tower and MTP head. Reasoning

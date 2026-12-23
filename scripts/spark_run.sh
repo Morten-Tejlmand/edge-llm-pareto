@@ -9,12 +9,12 @@
 #   scripts/spark_run.sh pilot   # correctness check: every model and quantization on both
 #                                # engines once (concurrency 1, one trial, no warmup trial),
 #                                # then tokenizer, answer and likelihood checks (~2-3 h)
-#   scripts/spark_run.sh estimate  # the full study's exact settings (all 110 configurations,
+#   scripts/spark_run.sh estimate  # the full study's exact settings (all 105 configurations,
 #                                  # warmup trial, idle windows, likelihood) with 2 trials each
 #                                  # instead of 30 (~11-14 h; ESTIMATE_TRIALS=n changes it), then
 #                                  # every check plus a full-study run-time estimate.
 #                                  # Resumable in results/estimate/.
-#   scripts/spark_run.sh full    # preflight + full study, 3,300 trials (110 configurations)
+#   scripts/spark_run.sh full    # preflight + full study, 3,150 trials (105 configurations)
 #   scripts/spark_run.sh vllm-check  # vLLM only: every vLLM row once (models in config order),
 #                                    # then tokenizer check, likelihood and QA summary
 #
@@ -28,7 +28,7 @@
 #   MODELS=gemma-4-26b-a4b               only these models (comma-separated), in every mode:
 #                                        downloads, preflight and study. estimate/full then
 #                                        write to results/<mode>-<models> instead of results/<mode>
-#                                        (scripts/spark_run_qwen3.5-9b.sh sets MODELS=qwen3.5-9b)
+#                                        (scripts/spark_run_gemma-4-12b.sh sets MODELS=gemma-4-12b)
 set -euo pipefail
 
 MODE="${1:-pilot}"
@@ -96,7 +96,7 @@ echo "Available memory: ${AVAIL_GB} GB"
 HF_CACHE="${HF_HOME:-$HOME/.cache/huggingface}"
 mkdir -p "$HF_CACHE"
 FREE_GB=$(df -Pk "$HF_CACHE" | awk 'NR==2 {print int($4/1024/1024)}')
-echo "Free disk at $HF_CACHE: ${FREE_GB} GB (all models need ~220 GB; Qwen3.5-9B alone ~80 GB)"
+echo "Free disk at $HF_CACHE: ${FREE_GB} GB (all models need ~220 GB; Gemma 4 12B alone ~80 GB)"
 [ "$FREE_GB" -ge 150 ] || echo "Warning: less than 150 GB free; downloads already in the cache do not count again."
 
 # ---------------------------------------------------------------- python env

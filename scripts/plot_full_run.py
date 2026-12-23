@@ -28,6 +28,8 @@ ENGINE_NAME = {'llama_cpp': 'llama.cpp', 'vllm': 'vLLM'}
 MODEL_NAME = {'qwen3.8-27b': 'Qwen3.8-27B (dense)', 'gemma-4-26b-a4b': 'Gemma 4 26B-A4B (MoE)',
               'nemotron-3.5-lightning-30b-a3b': 'Nemotron 3.5 30B-A3B (hybrid MoE)'}
 MODELS = list(MODEL_NAME)
+# Run separately (scripts/spark_run_gemma-4-12b.sh); labelled when its rows are plotted.
+MODEL_NAME['gemma-4-12b'] = 'Gemma 4 12B (dense)'
 SHORT = {'gguf-bf16': 'BF16', 'gguf-ud-q8_k_xl': 'Q8_K_XL', 'gguf-ud-q4_k_xl': 'Q4_K_XL',
          'unsloth-bf16': 'BF16', 'unsloth-fp8': 'FP8', 'unsloth-nvfp4': 'NVFP4', 'nvidia-nvfp4': 'NVFP4'}
 TIER = {'BF16': 'BF16', 'Q8_K_XL': '8-bit', 'FP8': '8-bit', 'Q4_K_XL': '4-bit', 'NVFP4': '4-bit'}
